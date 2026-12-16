@@ -5,10 +5,9 @@ Run from the benchmark/ folder:
     python -m unittest discover -s tests
 """
 
-import fnmatch
 import glob
 import hashlib
-import importlib.util
+import importlib.metadata
 import io
 import logging
 import shutil
@@ -20,6 +19,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pandas as pd
+from huggingface_hub.errors import HfHubHTTPError
+from huggingface_hub.utils import filter_repo_objects
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -125,6 +126,10 @@ class TestPlanUpload(StagingTestCase):
                 self.assertRefused("unexpected file")
                 (self.staging / path).unlink()
 
+    def test_backslash_in_a_path_is_refused(self):
+        (self.staging / "odaq-collection/a\\b.wav").write_bytes(b"x")
+        self.assertRefused(r"a\\b.wav: a backslash in a path is not supported on the Hub")
+
     def test_upload_metadata_is_skipped(self):
         (self.staging / ".cache/huggingface/upload").mkdir(parents=True)
         (self.staging / ".cache/huggingface/upload/README.md.metadata").write_text("0")
@@ -180,6 +185,11 @@ class TestManifestMarker(StagingTestCase):
         self.assertIn("older download_collection.py", problems)
         self.assertIn("re-run `python download_collection.py --root /path/to/odaq-collection --manifest "
                       "manifest.csv` with Zenodo's zip beside the collection folder", problems)
+
+    def test_missing_manifest(self):
+        self.manifest.unlink()
+        with self.assertRaisesRegex(PublishCheckError, "manifest .* not found; write it with"):
+            publish_hf.check_manifest_marker(self.manifest)
 
     def test_manifest_written_without_the_zip(self):
         for marker in ["", "f" * 32]:
@@ -252,10 +262,10 @@ class FakeApi:
     """
 
     def __init__(self, files: dict[str, bytes] | None = None, private: bool = False,
-                 tags: dict[str, str] | None = None, corrupt: str | None = None) -> None:
-        self.files = {".gitattributes": b"*.wav filter=lfs"} | (files or {})
-        self.exists, self.private, self.tags, self.corrupt = files is not None, private, tags or {}, corrupt
-        self.commits, self.calls = 1, []
+                 tags: dict[str, str] | None = None, corrupt: str | None = None, empty: bool = False) -> None:
+        self.files = {} if empty else {".gitattributes": b"*.wav filter=lfs"} | (files or {})
+        self.exists, self.private, self.tags, self.corrupt = files is not None or empty, private, tags or {}, corrupt
+        self.commits, self.calls = 0 if empty else 1, []
 
     def repo_exists(self, repo_id, repo_type):
         return self.exists
@@ -266,8 +276,9 @@ class FakeApi:
         self.exists, self.private = True, private
         return f"https://huggingface.co/datasets/{repo_id}"
 
-    def repo_info(self, repo_id, repo_type):
-        return SimpleNamespace(private=self.private, sha=f"commit{self.commits}")
+    def repo_info(self, repo_id, repo_type, revision=None):
+        sha = self.tags[revision] if revision else f"commit{self.commits}" if self.commits else None
+        return SimpleNamespace(private=self.private, sha=sha)
 
     def list_repo_tree(self, repo_id, repo_type, revision, recursive):
         self.calls.append(("list_repo_tree", revision))
@@ -276,10 +287,9 @@ class FakeApi:
     def _receive(self, folder_path, allow_patterns):
         self.calls.append(("upload", folder_path))
         before = dict(self.files)
-        for path in Path(folder_path).rglob("*"):
-            rel = path.relative_to(folder_path).as_posix()
-            if path.is_file() and any(fnmatch.fnmatch(rel, p) for p in allow_patterns):
-                self.files[rel] = path.read_bytes()
+        local = [p.relative_to(folder_path).as_posix() for p in Path(folder_path).rglob("*") if p.is_file()]
+        for rel in filter_repo_objects(local, allow_patterns=allow_patterns):  # as huggingface_hub filters
+            self.files[rel] = (Path(folder_path) / rel).read_bytes()
         if self.corrupt:
             self.files[self.corrupt] = b"corrupted on the way"
         if self.files != before:
@@ -289,7 +299,9 @@ class FakeApi:
         self._receive(folder_path, allow_patterns)
 
     def list_repo_refs(self, repo_id, repo_type):
-        return SimpleNamespace(tags=[SimpleNamespace(name=n, target_commit=c) for n, c in self.tags.items()])
+        # The Hub gives an annotated tag's own object id here, not its commit.
+        return SimpleNamespace(tags=[SimpleNamespace(name=n, target_commit=f"tag-object-{c}")
+                                     for n, c in self.tags.items()])
 
     def create_tag(self, repo_id, tag, revision, repo_type, tag_message):
         self.calls.append(("create_tag", tag, revision))
@@ -303,22 +315,29 @@ class FakeApi2(FakeApi):
     """huggingface_hub 2.x: upload_folder instead of upload_large_folder."""
 
     upload_large_folder = property(doc="absent in 2.x")  # hasattr() is False
+    summary = True  # a short upload ends before huggingface_hub's first 30 s summary
 
     def upload_folder(self, **kwargs):
         self.upload_kwargs = kwargs
-        logging.getLogger("huggingface_hub._upload_pipeline").info(
-            "Uploading... 9/9 files checked, 5/5 uploaded (1.50kB transferred), 9 committed in 1 commit(s)")
+        if self.summary:
+            logging.getLogger("huggingface_hub._upload_pipeline").info(
+                "Uploading... 9/9 files checked, 5/5 uploaded (1.50kB transferred), 9 committed in 1 commit(s)")
         self._receive(kwargs["folder_path"], kwargs["allow_patterns"])
 
 
 def xet(available: bool = True, disabled: bool = False):
     """Patch whether hf_xet is installed and whether HF_HUB_DISABLE_XET is set."""
-    find_spec = importlib.util.find_spec
+    version = importlib.metadata.version
     from huggingface_hub import constants
 
-    return [mock.patch.object(publish_hf.importlib.util, "find_spec",
-                              lambda name: (find_spec("json") if available else None) if name == "hf_xet"
-                              else find_spec(name)),
+    def fake_version(name: str) -> str:
+        if name != "hf_xet":
+            return version(name)
+        if available:
+            return "1.0.0"
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    return [mock.patch.object(publish_hf.importlib.metadata, "version", fake_version),
             mock.patch.object(constants, "HF_HUB_DISABLE_XET", disabled)]
 
 
@@ -395,12 +414,29 @@ class TestPublish(StagingTestCase):
             self.publish(api)
         self.assertNothingUploaded(api)
 
-    def test_rerun_of_a_tagged_upload_changes_nothing(self):
+    def test_rerun_of_a_tagged_upload_sends_nothing(self):
         api = FakeApi(private=True)
         self.publish(api)
         files, tags = dict(api.files), dict(api.tags)
-        self.assertIn("tag zenodo-1 already points to commit2", "\n".join(self.publish(api)))
+        api.calls.clear()
+        summary = "\n".join(self.publish(api))
+        self.assertIn("main (commit2) already matches the staging folder; nothing uploaded", summary)
+        self.assertIn("tag zenodo-1 already points to commit2", summary)
         self.assertEqual((api.files, api.tags, api.commits), (files, tags, 2))
+        self.assertEqual([c[0] for c in api.calls], ["list_repo_tree"])
+
+    def test_matching_main_is_tagged_without_an_upload(self):
+        api = FakeApi(private=True)
+        self.publish(api, tag=None)
+        api.calls.clear()
+        self.assertIn("created tag zenodo-1 at commit2", "\n".join(self.publish(api)))
+        self.assertNotIn("upload", [c[0] for c in api.calls])
+
+    def test_empty_repo_without_a_commit(self):
+        api = FakeApi(private=True, empty=True)
+        summary = "\n".join(self.publish(api))
+        self.assertIn("0 of 9 files already match", summary)
+        self.assertEqual(api.tags, {"zenodo-1": "commit1"})
 
     def test_no_tag(self):
         api = FakeApi()
@@ -417,10 +453,13 @@ class TestPublish(StagingTestCase):
         self.assertEqual(api.tags, {"zenodo-1": "commit2"})
 
     def test_allow_patterns_match_only_their_own_path(self):
-        for path in ["odaq-collection/a[1].wav", "odaq-collection/b*?.wav", "odaq-collection/[!x].wav"]:
+        # With huggingface_hub's own filter, as upload_folder and upload_large_folder apply it.
+        paths = ["odaq-collection/a[1].wav", "odaq-collection/a1.wav", "odaq-collection/b*?.wav",
+                 "odaq-collection/bxy.wav", "odaq-collection/[!x].wav", "odaq-collection/y.wav",
+                 "odaq-collection/A[1].WAV", "odaq-collection/sub/a[1].wav"]
+        for path in paths:
             with self.subTest(path=path):
-                self.assertTrue(fnmatch.fnmatch(path, glob.escape(path)))
-                self.assertFalse(fnmatch.fnmatch("odaq-collection/a1.wav", glob.escape(path)))
+                self.assertEqual(list(filter_repo_objects(paths, allow_patterns=[glob.escape(path)])), [path])
 
     def test_upload_folder_call_on_huggingface_hub_2(self):
         api = FakeApi2()
@@ -434,8 +473,24 @@ class TestPublish(StagingTestCase):
         self.assertEqual(kwargs["repo_id"], "user/mirror")
         self.assertNotIn("delete_patterns", kwargs)
         self.assertEqual(sorted(kwargs["allow_patterns"]), sorted(glob.escape(f.path) for f in self.plan()))
-        self.assertIn("sent 1,500 bytes for", summary)
+        self.assertRegex(summary, r"sent at least 1,500 bytes for [\d,]+ logical \(\d+%; huggingface_hub's "
+                                  r"last report, \d+ s before the end\)")
         self.assertEqual(api.tags, {"zenodo-1": "commit2"})
+
+    def test_bytes_sent_unknown_without_a_summary(self):
+        quiet = FakeApi2()
+        quiet.summary = False
+        for api, message in [(quiet, "bytes sent: unknown (huggingface_hub reports every 30 s and sent no report)"),
+                             (FakeApi(), "bytes sent: unknown (huggingface_hub 1.x reports its own progress)")]:
+            with self.subTest(api=type(api).__name__):
+                patches = xet()
+                for patch in patches:
+                    patch.start()
+                try:
+                    self.assertIn(message, "\n".join(self.publish(api)))
+                finally:
+                    for patch in patches:
+                        patch.stop()
 
     def test_missing_or_disabled_hf_xet_is_refused_before_the_hub(self):
         for available, disabled, message in [(False, False, "hf_xet is not installed"),
@@ -522,6 +577,24 @@ class TestMain(StagingTestCase):
         files_table(TREE).assign(subset="", crc32="0").to_csv(self.manifest, index=False)
         self.assertEqual(self.run_main("--repo-id", "user/mirror", "--manifest", str(self.manifest)), 0)
         self.assertIn("NOTE: --upload would refuse this manifest", self.printed)
+
+    def test_missing_manifest_exits_1(self):
+        api = mock.Mock()
+        self.assertEqual(self.run_main("--repo-id", "user/mirror", "--manifest", str(self.root / "no.csv"),
+                                       "--upload", api=api), 1)
+        self.assertIn("CHECK FAILED: manifest", self.printed)
+        self.assertEqual(api.mock_calls, [])
+
+    def test_hub_error_exits_1_without_a_traceback(self):
+        class Forbidden(FakeApi):
+            def create_repo(self, repo_id, repo_type, private):
+                raise HfHubHTTPError("403 Forbidden: you cannot create a repository here",
+                                     response=mock.Mock(headers={}))
+
+        self.assertEqual(self.run_main("--repo-id", "user/mirror", "--manifest", str(self.manifest),
+                                       "--upload", api=Forbidden()), 1)
+        self.assertIn("CHECK FAILED: a Hub request failed: 403 Forbidden", self.printed)
+        self.assertIn("Check that the token can see and write user/mirror", self.printed)
 
     def test_upload(self):
         api = FakeApi()

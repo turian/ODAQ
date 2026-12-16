@@ -214,7 +214,8 @@ column records that check, and `--upload` refuses a manifest without it. A new r
 private unless `--public` is given; an existing repository keeps its visibility, and a public one
 is uploaded to only with `--public`. Visibility, an existing tag, files already on the Hub and
 `hf_xet` are all checked before anything is written there. The upload sends only the planned files, is split
-into several commits and resumes when run again; nothing on the Hub is deleted. Afterwards
+into several commits and resumes when run again; nothing on the Hub is deleted, and nothing is
+sent when the Hub already holds exactly these files. Afterwards
 every remote file's size and checksum is compared with the local one, and the commit is tagged
 only if all match. Hashing, the upload and the verification show progress with an ETA (a bar on
 a terminal, a line every 30 s in a log). Credentials come from `huggingface_hub`
