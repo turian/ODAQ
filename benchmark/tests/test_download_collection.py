@@ -9,6 +9,7 @@ Each test serves a small synthetic zip from a thread on 127.0.0.1 and pins its o
 size and MD5, so no test touches the network or needs the real collection.
 """
 
+import email.utils
 import hashlib
 import io
 import os
@@ -20,6 +21,7 @@ import threading
 import unittest
 import zipfile
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -93,12 +95,14 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if mode == "badstart":  # claims a Range answer but always sends from byte 0
+        if mode in ("badstart", "latestart"):  # a Range answer from byte 0, or past the request
+            asked = int(self.headers.get("Range").split("=")[1].split("-")[0])
+            start = 0 if mode == "badstart" else asked + 1000
             self.send_response(206)
-            self.send_header("Content-Range", f"bytes 0-{len(body) - 1}/{len(body)}")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{len(body)}")
+            self.send_header("Content-Length", str(len(body) - start))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(body[start:])
             return
         if mode == "wrong":
             body = bytes(b ^ 0xFF for b in body[:64]) + body[64:]
@@ -282,12 +286,46 @@ class DownloadTests(_Case):
         self.assertEqual(self.run_main("--retries", "2"), 1)
         self.assertEqual(len(self.server.requests), 5)
 
-    def test_206_from_wrong_offset_rejected(self):
+    def test_206_from_earlier_offset_skips_what_is_there(self):
         self.part.write_bytes(ZIP[:60_000])
         self.server.plan.append("badstart")
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.server.requests, ["bytes=60000-"])
+        self.assertEqual(self.zip.read_bytes(), ZIP)
+
+    def test_206_from_later_offset_rejected(self):
+        self.part.write_bytes(ZIP[:60_000])
+        self.server.plan.append("latestart")
         self.assertEqual(self.run_main(), 1)
         self.assertIn("unexpected Content-Range", self.stderr)
         self.assertEqual(self.part.read_bytes(), ZIP[:60_000])
+
+    def test_partial_larger_than_zip_starts_over(self):
+        self.part.write_bytes(ZIP + b"extra")
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.server.requests, [None])
+        self.assertEqual(self.zip.read_bytes(), ZIP)
+
+    def test_retry_after_http_date(self):
+        self.assertEqual(dc._retry_after({"Retry-After": "Wed, 21 Oct 2015 07:28:00 -0000"}), 0.0)
+        self.assertEqual(dc._retry_after({"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}), 0.0)
+        later = email.utils.format_datetime(datetime.now(timezone.utc) + timedelta(seconds=120),
+                                            usegmt=True)
+        self.assertTrue(100 < dc._retry_after({"Retry-After": later}) <= 120)
+        self.assertIsNone(dc._retry_after({"Retry-After": "soon"}))
+
+    def test_local_errors_fail_fast(self):
+        missing = (self.dir / "missing.zip").as_uri()
+        self.assertEqual(self.run_main("--url", missing), 1)
+        self.assertIn("Cannot read", self.stderr)
+        self.assertEqual(self.run_main("--url", "mirror.example/odaq-collection.zip"), 1)
+        self.assertIn("Unsupported URL", self.stderr)
+        self.part.write_bytes(ZIP[:100])
+        self.part.chmod(0o444)
+        self.addCleanup(self.part.chmod, 0o644)
+        self.assertEqual(self.run_main(), 1)
+        self.assertIn("Cannot write", self.stderr)
+        self.assertEqual(self.sleeps, [])
 
     def test_wrong_size_rejected_before_download(self):
         archive = replace(self.archive, size=len(ZIP) + 1)
@@ -346,6 +384,72 @@ class OfflineTests(_Case):
         (self.root / "2025-aes" / "item" / "target.wav").write_bytes(b"short")
         self.assertEqual(self.run_main(), 1)
         self.assertIn("size", self.stderr)
+
+    def test_manifest_rejects_crc_mismatch(self):
+        self.assertEqual(self.run_main(), 0)
+        target = self.root / "2025-aes" / "item" / "target.wav"
+        data = bytearray(target.read_bytes())
+        data[0] ^= 0xFF  # same size, so only the CRC can tell
+        target.write_bytes(bytes(data))
+        self.assertEqual(self.run_main("--manifest", str(self.dir / "files.csv")), 1)
+        self.assertIn("CRC-32", self.stderr)
+        self.assertFalse((self.dir / "files.csv").exists())
+
+    def test_wrong_zip_beside_good_folder_is_ignored(self):
+        self.assertEqual(self.run_main(), 0)
+        for data in (b"not a zip", b"\0" * len(ZIP), _make_zip({"odaq-collection/x": b"x"})):
+            self.zip.write_bytes(data)
+            self.assertEqual(self.run_main(), 0, self.stderr)
+        self.assertEqual(len(self.server.requests), 1)
+
+    def test_killed_unpack_is_recovered(self):
+        self.assertEqual(self.run_main(), 0)
+        # As if SIGKILLed after moving the old folder aside, and with a half-written new one.
+        tmp = self.dir / ".odaq-collection-unpack-killed"
+        (tmp / "odaq-collection").mkdir(parents=True)
+        os.rename(self.root, tmp / "previous")
+        stale = self.dir / ".odaq-collection-unpack-stale"
+        stale.mkdir()
+        self.assertEqual(self.run_main(), 0, self.stderr)
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()),
+                         ["odaq-collection", "odaq-collection.zip"])
+        self.assertEqual(len(self.server.requests), 1)
+
+    def test_interrupt_after_moving_old_folder_restores_it(self):
+        self.assertEqual(self.run_main(), 0)
+        (self.root / "marker").write_text("old")
+        rename = os.rename
+
+        def rename_then_interrupt(src, dst):
+            rename(src, dst)
+            if Path(dst).name == "previous":
+                raise KeyboardInterrupt
+
+        with mock.patch.object(dc.os, "rename", rename_then_interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_main("--force")
+        self.assertEqual((self.root / "marker").read_text(), "old")
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()),
+                         ["odaq-collection", "odaq-collection.zip"])
+
+    def test_broken_symlink_root_is_refused(self):
+        self.root.symlink_to(self.dir / "gone")
+        self.assertEqual(self.run_main(), 1)
+        self.assertIn("broken symbolic link", self.stderr)
+        self.assertTrue(self.root.is_symlink())
+        self.assertEqual(self.server.requests, [])
+
+    def test_symlink_root_is_kept(self):
+        real = self.dir / "real" / "odaq-collection"
+        real.parent.mkdir()
+        self.root.symlink_to(real, target_is_directory=True)
+        real.mkdir()
+        (real / "stale.txt").write_text("old")
+        self.assertEqual(self.run_main("--force"), 0, self.stderr)
+        self.assertTrue(self.root.is_symlink())
+        self.assertEqual((real / "2025-aes" / "item" / "target.wav").read_bytes(),
+                         ENTRIES["odaq-collection/2025-aes/item/target.wav"])
+        self.assertFalse((real / "stale.txt").exists())
 
     def test_manifest_matches_zip(self):
         self.assertEqual(self.run_main("--manifest", str(self.dir / "files.csv")), 0)
@@ -462,27 +566,58 @@ class CheckTests(unittest.TestCase):
         soundfile.write(self.root / "subset" / "item" / "a.wav", np.zeros((479, 2)), 48_000)
         ok, out = self.check()
         self.assertTrue(ok, out)
-        self.assertIn("fake: 2 pairs, 3 WAVs, 0 problems, 1 pairs with notes", out)
-        self.assertIn("fake: length differs in 1 pairs", out)
+        self.assertIn("fake: 2 pairs, 3 WAVs, 0 problems, 1 pair with notes", out)
+        self.assertIn("fake: length differs in 1 pair,", out)
         self.assertIn("subset/item/a.wav: 479 frames, reference 480 (-1)", out)
 
     def test_low_rate_anchor_is_a_note(self):
         # Like the 2025-lanzendorfer anchors: same duration, lower sample rate.
         soundfile.write(self.root / "subset" / "item" / "a.wav", np.zeros((35, 2)), 3_500)
-        soundfile.write(self.root / "subset" / "item" / "b.wav", np.zeros((480, 1)), 48_000)
         ok, out = self.check()
         self.assertTrue(ok, out)
-        self.assertIn("fake: sample rate differs in 1 pairs", out)
+        self.assertIn("fake: sample rate differs in 1 pair,", out)
         self.assertIn("subset/item/a.wav: 3500 Hz, reference 48000 Hz", out)
-        self.assertIn("fake: channels differs in 1 pairs", out)
         self.assertNotIn("length differs", out)  # 35 / 3500 Hz == 480 / 48000 Hz
+
+    def test_length_tolerance_is_one_sample_at_the_lower_rate(self):
+        # 36 frames at 3.5 kHz is exactly one low-rate sample longer than 480 at 48 kHz.
+        soundfile.write(self.root / "subset" / "item" / "a.wav", np.zeros((36, 2)), 3_500)
+        soundfile.write(self.root / "subset" / "item" / "b.wav", np.zeros((37, 2)), 3_500)
+        ok, out = self.check()
+        self.assertTrue(ok, out)
+        self.assertIn("fake: length differs in 1 pair,", out)
+        self.assertIn("subset/item/b.wav: 0.0106 s", out)
+        self.assertNotIn("a.wav: 0.", out)
 
     def test_low_rate_and_shorter_notes_both(self):
         soundfile.write(self.root / "subset" / "item" / "a.wav", np.zeros((30, 2)), 3_500)
         ok, out = self.check()
         self.assertTrue(ok, out)
-        self.assertIn("fake: sample rate differs in 1 pairs", out)
-        self.assertIn("fake: length differs in 1 pairs", out)
+        self.assertIn("fake: sample rate differs in 1 pair,", out)
+        self.assertIn("fake: length differs in 1 pair,", out)
+
+    def test_channel_difference_fails(self):
+        soundfile.write(self.root / "subset" / "item" / "b.wav", np.zeros((480, 1)), 48_000)
+        ok, out = self.check()
+        self.assertFalse(ok)
+        self.assertIn("subset/item/b.wav: 1 channels, reference 2", out)
+        self.assertIn("Check FAILED: 1 problem", out)
+
+    def test_failing_loader_fails(self):
+        class Broken(_FakeLoader):
+            def pairs(self):
+                raise FileNotFoundError("results.csv")
+
+        with mock.patch("sys.stdout", io.StringIO()) as out:
+            ok = dc.check_collection(self.root, self.archive, {"fake": _FakeLoader, "broken": Broken})
+        self.assertFalse(ok)
+        self.assertIn("broken: loader failed (FileNotFoundError: results.csv)", out.getvalue())
+
+    def test_missing_soundfile_is_a_clear_error(self):
+        with mock.patch.dict(sys.modules, {"soundfile": None}):
+            ok, out = self.check()
+        self.assertFalse(ok)
+        self.assertIn("pip install -r requirements.txt", out)
 
     def test_count_difference_is_a_warning(self):
         self.archive = replace(self.archive, pairs=3)
