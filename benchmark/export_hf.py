@@ -3,15 +3,19 @@
 export_hf.py — stage the ODAQ Collection as a Hugging Face dataset mirror.
 
 Writes a local staging folder with the layout of the Hub mirror. The collection's
-files are linked unchanged; only the card and four small tables are new:
+files are linked unchanged; the card and four Parquet configurations are new:
 
     README.md                  dataset card, rendered from hf_dataset_card.md
-    metadata.parquet           `pairs`: one row per reference/target pair (two audio columns)
-    tables/ratings.parquet     `ratings`: every row of every results CSV, with session fields
-    tables/sessions.parquet    `sessions`: one row per listening-test session XML, verbatim
-    tables/files.parquet       `files`: manifest with path, size, CRC-32, SHA-256, subset
-    odaq-collection/           link to COLLECTION_ROOT
-    odaq-collection.zip        link to the Zenodo zip
+    data/pairs/test-*.parquet  `pairs`: one row per reference/target pair, with the original
+                               WAV bytes embedded in two audio columns
+    data/ratings/...           `ratings`: every row of every results CSV, with session fields
+    data/sessions/...          `sessions`: one row per listening-test session XML, verbatim
+    data/files/...             `files`: manifest with path, size, CRC-32, SHA-256, subset
+    odaq-collection/           link to COLLECTION_ROOT (plain mirror files)
+    odaq-collection.zip        link to the Zenodo zip (plain mirror file)
+
+Every Parquet file carries the `huggingface` schema metadata that `datasets` writes, so
+the Hub and `datasets` read `reference` and `target` as Audio without a loading script.
 
 Pairs come unchanged from the LOADER_REGISTRY loaders, ratings straight from the
 results CSVs. Every check raises ExportCheckError, so a staging folder that exists
@@ -54,13 +58,22 @@ ZENODO_ZIP_MD5 = "cd5ad8a4ae8a0a486fd2a1f6de155d75"
 TREE_NAME = "odaq-collection"
 ZIP_NAME = "odaq-collection.zip"
 CARD_TEMPLATE = Path(__file__).resolve().parent / "hf_dataset_card.md"
-# Table -> its file in the staging folder.
-TABLE_PATHS = {
-    "pairs": "metadata.parquet",
-    "ratings": "tables/ratings.parquet",
-    "sessions": "tables/sessions.parquet",
-    "files": "tables/files.parquet",
-}
+# Each configuration is written to data/<name>/test-XXXXX-of-YYYYY.parquet (one `test` split).
+DATA_DIR = "data"
+CONFIGS = ["pairs", "ratings", "sessions", "files"]
+# Audio columns of `pairs`: struct<bytes, path> holding the original WAV file.
+AUDIO_COLUMNS = ["reference", "target"]
+# Embedded audio per `pairs` shard, and rows per row group (small, so a streaming read of
+# one row fetches little audio).
+PAIRS_SHARD_BYTES = 300_000_000
+PAIRS_ROW_GROUP_SIZE = 10
+# Parquet column types; every other column is a string.
+INT_COLUMNS = {"sample_rate", "num_ratings", "source_row", "reference_plays", "plays",
+               "session_id", "size"}
+FLOAT_COLUMNS = {"mean_score", "score", "trial_seconds"}
+BOOL_COLUMNS = {"is_anchor", "in_benchmark"}
+# Everything a staging folder may hold; an earlier staging folder with anything else is left alone.
+STAGED_NAMES = {"README.md", DATA_DIR, TREE_NAME, ZIP_NAME}
 
 # Results CSV -> folder holding its listening-test session XMLs.
 SESSION_DIRS = {
@@ -91,6 +104,7 @@ EXTRA_PAIRS_GROUP = "2025-aes additional SH items"
 # Expected sizes of Zenodo record 23425817.
 EXPECTED_NUM_FILES = 1177
 EXPECTED_NUM_WAVS = 1044
+EXPECTED_RATING_ROWS = 6240 + 1920 + 1920 + 2816 + 256 + 2254 + 864 + 2970
 EXPECTED_BENCHMARK_PAIRS = {
     "2024-icassp + 2024-aes": 210,
     "2025-aes": 154,
@@ -235,6 +249,16 @@ def check_zip(zip_path: Path, files: pd.DataFrame) -> str:
 # Sessions
 # ---------------------------------------------------------------------------
 
+def _attribute(element: ElementTree.Element, name: str, rel: Path, kind: type = str) -> Any:
+    """Return an XML attribute converted to kind, or raise ExportCheckError if it is missing or invalid."""
+    value = element.get(name)
+    _check(value is not None, f"{rel}: <{element.tag}> has no {name} attribute")
+    try:
+        return kind(value)
+    except ValueError:
+        raise ExportCheckError(f"{rel}: <{element.tag} {name}={value!r}> is not a {kind.__name__}") from None
+
+
 def parse_session(path: Path, collection: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Read one listening-test session XML.
 
@@ -269,12 +293,12 @@ def parse_session(path: Path, collection: Path) -> tuple[dict[str, Any], list[di
             test_files.append({
                 "session_file": session["session_file"],
                 "subject_name": subject,
-                "trial_name": trial.get("trialName"),
-                "trial_seconds": float(trial.get("trialSeconds")),
-                "reference_plays": int(trial.get("referencePlays")),
-                "file_name": test_file.get("fileName"),
-                "plays": int(test_file.get("plays")),
-                "xml_score": float(test_file.get("score")),
+                "trial_name": _attribute(trial, "trialName", rel),
+                "trial_seconds": _attribute(trial, "trialSeconds", rel, float),
+                "reference_plays": _attribute(trial, "referencePlays", rel, int),
+                "file_name": _attribute(test_file, "fileName", rel),
+                "plays": _attribute(test_file, "plays", rel, int),
+                "xml_score": _attribute(test_file, "score", rel, float),
                 "comment": test_file.get("comment"),
             })
     return session, test_files
@@ -419,6 +443,17 @@ def rating_sources() -> list[tuple[str, str]]:
                for csv in loader_class(Path(".")).subjective_csvs()]
     sources.append((AES2025AdditionalLoader.CSV_PATH, EXTRA_PAIRS_GROUP))
     return sources
+
+
+def count_csv_rows(collection: Path) -> int:
+    """Count the data rows of every results CSV with the csv module, independently of pandas."""
+    import csv
+
+    total = 0
+    for source, _ in rating_sources():
+        with open(collection / source, newline="", encoding="utf-8") as handle:
+            total += sum(1 for row in csv.reader(handle) if row) - 1
+    return total
 
 
 def load_ratings(collection: Path, test_files: dict[str, pd.DataFrame]) -> pd.DataFrame:
@@ -594,6 +629,7 @@ def check_counts(pairs: pd.DataFrame, ratings: pd.DataFrame, sessions: pd.DataFr
         lines.append(f"{subset}/{experiment}: {num_pairs} pairs x {per_pair} ratings")
     _check(len(pairs) == sum(n for n, _ in EXPECTED_PAIR_RATINGS.values()),
            f"{len(pairs)} pairs in total")
+    _check(csv_rows == EXPECTED_RATING_ROWS, f"{csv_rows} CSV rows, expected {EXPECTED_RATING_ROWS}")
     _check(len(ratings) == csv_rows and not ratings.duplicated(["source_csv", "source_row"]).any(),
            f"{len(ratings)} ratings for {csv_rows} CSV rows")
     lines.append(f"ratings: {len(ratings)} rows, each CSV row exactly once "
@@ -671,6 +707,53 @@ def check_audio_paths(pairs: pd.DataFrame, files: pd.DataFrame, staging: Path) -
 # Staging
 # ---------------------------------------------------------------------------
 
+def _absolute(path: Path) -> Path:
+    """Return an absolute path without resolving its last component (which may be a link)."""
+    return path.parent.resolve() / path.name
+
+
+def _is_hardlink_copy(path: Path, source: Path) -> bool:
+    """Whether path is a hard-linked copy of source, as link_into makes: same inodes, nothing else."""
+    def same(a: Path, b: Path) -> bool:
+        return b.is_file() and (a.stat().st_dev, a.stat().st_ino) == (b.stat().st_dev, b.stat().st_ino)
+
+    if path.is_symlink():
+        return False
+    if source.is_file():
+        return path.is_file() and same(path, source)
+    if not (path.is_dir() and source.is_dir()):
+        return False
+    for item in path.rglob("*"):
+        if item.is_symlink() or (item.is_file() and not same(item, source / item.relative_to(path))):
+            return False
+    return True
+
+
+def remove_link(destination: Path, source: Path | None) -> None:
+    """Remove a link to source that link_into made earlier; refuse to remove anything else.
+
+    Args:
+        destination: Path inside a staging folder.
+        source: What the link should point to, or None if unknown (then only symlinks go).
+
+    Returns:
+        None.
+    """
+    if destination.is_symlink():
+        destination.unlink()
+        return
+    if not destination.exists():
+        return
+    _check(source is not None and _absolute(destination) != source.resolve()
+           and _is_hardlink_copy(destination, source.resolve()),
+           f"{destination} is not a link made by export_hf.py; move it away or choose another "
+           f"staging folder")
+    if destination.is_dir():
+        shutil.rmtree(destination)
+    else:
+        destination.unlink()
+
+
 def link_into(source: Path, destination: Path, mode: str) -> None:
     """Link a file or folder into the staging folder without copying its bytes.
 
@@ -682,10 +765,10 @@ def link_into(source: Path, destination: Path, mode: str) -> None:
     Returns:
         None.
     """
-    if destination.is_symlink() or destination.is_file():
-        destination.unlink()
-    elif destination.is_dir():
-        shutil.rmtree(destination)
+    source, target = source.resolve(), _absolute(destination)
+    _check(target != source and target not in source.parents and source not in target.parents,
+           f"{destination} would replace, contain or sit inside the source {source}")
+    remove_link(destination, source)
     if mode == "symlink":
         destination.symlink_to(source.resolve(), target_is_directory=source.is_dir())
     elif source.is_file():
@@ -698,6 +781,198 @@ def link_into(source: Path, destination: Path, mode: str) -> None:
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.hardlink_to(path)
+
+
+def _arrow_schema(columns: list[str]) -> Any:
+    """Return the Parquet schema of a table, with the `huggingface` features metadata.
+
+    Args:
+        columns: Column names; AUDIO_COLUMNS become struct<bytes, path>.
+
+    Returns:
+        A pyarrow schema.
+    """
+    import json
+
+    import pyarrow as pa
+
+    audio = pa.struct([("bytes", pa.binary()), ("path", pa.string())])
+    fields, features = [], {}
+    for name in columns:
+        if name in AUDIO_COLUMNS:
+            fields.append(pa.field(name, audio))
+            features[name] = {"_type": "Audio"}
+            continue
+        if name in INT_COLUMNS:
+            arrow_type, dtype = pa.int64(), "int64"
+        elif name in FLOAT_COLUMNS:
+            arrow_type, dtype = pa.float64(), "float64"
+        elif name in BOOL_COLUMNS:
+            arrow_type, dtype = pa.bool_(), "bool"
+        else:
+            arrow_type, dtype = pa.string(), "string"
+        fields.append(pa.field(name, arrow_type))
+        features[name] = {"dtype": dtype, "_type": "Value"}
+    metadata = {"huggingface": json.dumps({"info": {"features": features}})}
+    return pa.schema(fields, metadata=metadata)
+
+
+def _writer_options(schema: Any) -> dict[str, Any]:
+    """Return ParquetWriter options: zstd, except audio bytes, which are stored uncompressed.
+
+    With pyarrow 21 or newer, content-defined chunking and the page index are enabled, so
+    the Hub's Xet storage can deduplicate unchanged data between revisions.
+    """
+    import pyarrow as pa
+
+    leaves = []
+    for field in schema:
+        if pa.types.is_struct(field.type):
+            leaves.extend(f"{field.name}.{child.name}" for child in field.type)
+        else:
+            leaves.append(field.name)
+    raw = {f"{name}.bytes" for name in AUDIO_COLUMNS}
+    options = {
+        "compression": {leaf: "none" if leaf in raw else "zstd" for leaf in leaves},
+        "use_dictionary": [leaf for leaf in leaves if leaf not in raw],
+    }
+    if int(pa.__version__.split(".")[0]) >= 21:
+        options.update(use_content_defined_chunking=True, write_page_index=True)
+    return options
+
+
+def _shard_name(index: int, count: int) -> str:
+    """Return the file name of one shard of a configuration's `test` split."""
+    return f"test-{index:05d}-of-{count:05d}.parquet"
+
+
+def _clear_config(staging: Path, name: str) -> Path:
+    """Create data/<name>/ in the staging folder, removing Parquet files of an earlier run."""
+    folder = staging / DATA_DIR / name
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in folder.glob("*.parquet"):
+        old.unlink()
+    return folder
+
+
+def write_table(table: pd.DataFrame, staging: Path, name: str) -> list[Path]:
+    """Write a small configuration as one Parquet file.
+
+    Args:
+        table: The table, with its allowlisted columns.
+        staging: Staging root.
+        name: Configuration name.
+
+    Returns:
+        The written file.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    schema = _arrow_schema(list(table.columns))
+    arrow = pa.Table.from_pandas(table, schema=schema, preserve_index=False)
+    arrow = arrow.replace_schema_metadata(schema.metadata)
+    path = _clear_config(staging, name) / _shard_name(0, 1)
+    with pq.ParquetWriter(path, schema, **_writer_options(schema)) as writer:
+        writer.write_table(arrow)
+    return [path]
+
+
+def write_pairs(pairs: pd.DataFrame, files: pd.DataFrame, staging: Path,
+                shard_bytes: int = PAIRS_SHARD_BYTES) -> list[Path]:
+    """Write `pairs` with the original WAV bytes embedded, in shards of about shard_bytes.
+
+    Args:
+        pairs: Pairs table with staging-relative *_file_name columns.
+        files: Manifest; every embedded file must match its SHA-256.
+        staging: Staging root.
+        shard_bytes: Embedded audio per shard.
+
+    Returns:
+        The written shards.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    sizes = files.set_index("path")["size"]
+    hashes = files.set_index("path")["sha256"]
+    row_bytes = (sizes[pairs["reference_file_name"]].to_numpy()
+                 + sizes[pairs["target_file_name"]].to_numpy())
+    shards, current, total = [], [], 0
+    for row, size in enumerate(row_bytes):
+        if current and total + size > shard_bytes:
+            shards.append(current)
+            current, total = [], 0
+        current.append(row)
+        total += size
+    shards.append(current)
+
+    def audio(rel: str) -> dict[str, Any]:
+        data = (staging / rel).read_bytes()
+        _check(hashlib.sha256(data).hexdigest() == hashes[rel], f"{rel}: SHA-256 differs from the manifest")
+        return {"bytes": data, "path": rel}
+
+    schema = _arrow_schema(AUDIO_COLUMNS + list(pairs.columns))
+    metadata_schema = pa.schema([schema.field(c) for c in pairs.columns])
+    folder, paths = _clear_config(staging, "pairs"), []
+    for index, rows in enumerate(shards):
+        path = folder / _shard_name(index, len(shards))
+        with pq.ParquetWriter(path, schema, **_writer_options(schema)) as writer:
+            for start in range(0, len(rows), PAIRS_ROW_GROUP_SIZE):
+                batch = pairs.iloc[rows[start:start + PAIRS_ROW_GROUP_SIZE]]
+                columns = {c: pa.array([audio(p) for p in batch[f"{c}_file_name"]], schema.field(c).type)
+                           for c in AUDIO_COLUMNS}
+                table = pa.Table.from_pandas(batch, schema=metadata_schema, preserve_index=False)
+                for position, column in enumerate(AUDIO_COLUMNS):
+                    table = table.add_column(position, schema.field(column), columns[column])
+                writer.write_table(table.replace_schema_metadata(schema.metadata))
+        paths.append(path)
+        print(f"  wrote {path.name}: {len(rows)} pairs, {path.stat().st_size / 1e6:.0f} MB")
+    return paths
+
+
+def check_written(paths: dict[str, list[Path]], tables: dict[str, pd.DataFrame],
+                  files: pd.DataFrame) -> list[str]:
+    """Read the written Parquet files back and check rows, schemas and embedded audio.
+
+    Args:
+        paths: Written files per configuration.
+        tables: The tables that were written.
+        files: Manifest, to check every embedded audio cell's SHA-256.
+
+    Returns:
+        Summary lines.
+    """
+    import json
+
+    import pyarrow.parquet as pq
+
+    hashes = files.set_index("path")["sha256"]
+    lines = []
+    for name, written in paths.items():
+        rows, size, groups = 0, 0, 0
+        expected = [*AUDIO_COLUMNS, *tables[name].columns] if name == "pairs" else list(tables[name].columns)
+        for path in written:
+            parquet = pq.ParquetFile(path)
+            schema = parquet.schema_arrow
+            _check(schema.names == expected, f"{path.name}: columns {schema.names}")
+            features = json.loads(schema.metadata[b"huggingface"])["info"]["features"]
+            _check(list(features) == expected, f"{path.name}: huggingface features {list(features)}")
+            rows += parquet.metadata.num_rows
+            groups += parquet.metadata.num_row_groups
+            size += path.stat().st_size
+            if name == "pairs":
+                for group in range(parquet.metadata.num_row_groups):
+                    cells = parquet.read_row_group(group, columns=AUDIO_COLUMNS).to_pylist()
+                    for cell in (c for row in cells for c in row.values()):
+                        digest = hashlib.sha256(cell["bytes"]).hexdigest()
+                        _check(digest == hashes[cell["path"]],
+                               f"{path.name}: embedded {cell['path']} differs from the file")
+        _check(rows == len(tables[name]), f"{name}: wrote {rows} rows, expected {len(tables[name])}")
+        detail = "; every embedded WAV matches its SHA-256" if name == "pairs" else ""
+        lines.append(f"{DATA_DIR}/{name}: {rows:,} rows in {len(written)} file(s), {groups} row groups, "
+                     f"{size:,} bytes{detail}")
+    return lines
 
 
 def _size_category(num_rows: int) -> str:
@@ -725,13 +1000,9 @@ def render_card(collection: Path, tables: dict[str, pd.DataFrame]) -> str:
         for r in references.to_dict("records")
     )
     pairs, files = tables["pairs"], tables["files"]
-    rows = [f"| `{name}` | `{TABLE_PATHS[name]}` | {len(table):,} |" for name, table in tables.items()]
-    # The pairs' audio folders, so `datasets` picks the audio builder and fetches only that audio.
-    folders = sorted(set(zip(pairs["subset"], pairs["experiment"])))
-    globs = [f"    - {TREE_NAME}/{subset}/{experiment}/**/*.wav" for subset, experiment in folders]
+    rows = [f"| `{name}` | `{DATA_DIR}/{name}/` | {len(table):,} |" for name, table in tables.items()]
     values = {
-        "pairs_audio_globs": "\n".join(globs),
-        "size_category": _size_category(len(pairs)),
+        "size_category": _size_category(max(len(table) for table in tables.values())),
         "table_rows": "\n".join(rows),
         "num_pairs": f"{len(pairs):,}",
         "num_benchmark_pairs": f"{int(pairs['in_benchmark'].sum()):,}",
@@ -748,7 +1019,37 @@ def render_card(collection: Path, tables: dict[str, pd.DataFrame]) -> str:
     return card
 
 
-def export(collection: Path, staging: Path, zip_path: Path | None, link: str) -> list[str]:
+def clear_staging(folder: Path, collection: Path, zip_path: Path | None) -> None:
+    """Remove a staging folder written earlier by this script.
+
+    Refuses a folder holding anything but STAGED_NAMES, or a link it can't verify.
+
+    Args:
+        folder: Staging folder (or the partial folder of a failed run).
+        collection: Collection root its odaq-collection link points to.
+        zip_path: Zip its odaq-collection.zip link points to, or None.
+
+    Returns:
+        None.
+    """
+    if not (folder.exists() or folder.is_symlink()):
+        return
+    _check(folder.is_dir() and not folder.is_symlink(), f"{folder} is not a folder")
+    unknown = sorted(p.name for p in folder.iterdir() if p.name not in STAGED_NAMES)
+    _check(not unknown, f"{folder} holds files this script did not write: {unknown}; "
+                        f"choose a new staging folder")
+    remove_link(folder / TREE_NAME, collection)
+    remove_link(folder / ZIP_NAME, zip_path)
+    if (folder / DATA_DIR).is_dir() and not (folder / DATA_DIR).is_symlink():
+        shutil.rmtree(folder / DATA_DIR)
+    for name in ["README.md", DATA_DIR]:
+        if (folder / name).is_symlink() or (folder / name).is_file():
+            (folder / name).unlink()
+    folder.rmdir()
+
+
+def export(collection: Path, staging: Path, zip_path: Path | None, link: str,
+           shard_bytes: int = PAIRS_SHARD_BYTES) -> list[str]:
     """Build, check and write the staging folder.
 
     Args:
@@ -756,10 +1057,14 @@ def export(collection: Path, staging: Path, zip_path: Path | None, link: str) ->
         staging: Staging folder to create or update.
         zip_path: The Zenodo zip, or None to stage without it.
         link: "symlink" or "hardlink".
+        shard_bytes: Embedded audio per `pairs` shard.
 
     Returns:
         Summary lines.
     """
+    # Everything is written to a partial folder first, which replaces the staging folder
+    # only after every check passed, so a staging folder holds one complete, checked run.
+    build = staging.with_name(staging.name + ".partial")
     summary = []
     print("\n[1/5] Hashing files...")
     files = build_files_table(collection)
@@ -769,20 +1074,20 @@ def export(collection: Path, staging: Path, zip_path: Path | None, link: str) ->
     print("\n[2/5] Reading sessions and ratings...")
     sessions, test_files = load_sessions(collection)
     ratings = load_ratings(collection, test_files)
-    csv_rows = len(ratings)
+    csv_rows = count_csv_rows(collection)
 
     print("\n[3/5] Building pairs...")
     pairs = load_pairs(collection)
     pairs, ratings = attach_ratings(pairs, ratings)
 
-    print("\n[4/5] Staging...")
-    staging.mkdir(parents=True, exist_ok=True)
-    (staging / "tables").mkdir(exist_ok=True)
-    link_into(collection, staging / TREE_NAME, link)
+    print(f"\n[4/5] Staging into {build}...")
+    clear_staging(build, collection, zip_path)
+    build.mkdir(parents=True)
+    link_into(collection, build / TREE_NAME, link)
     if zip_path is not None:
-        link_into(zip_path, staging / ZIP_NAME, link)
-    pairs = attach_sample_rates(pairs, staging)
-    summary.append(check_audio_paths(pairs, files, staging))
+        link_into(zip_path, build / ZIP_NAME, link)
+    pairs = attach_sample_rates(pairs, build)
+    summary.append(check_audio_paths(pairs, files, build))
     summary.extend(check_counts(pairs, ratings, sessions, files, csv_rows))
     summary.append(check_pooled_means(pairs, collection))
     summary.append("sample rates: " + ", ".join(
@@ -800,13 +1105,22 @@ def export(collection: Path, staging: Path, zip_path: Path | None, link: str) ->
     summary.append("columns: all tables within their allowlists")
 
     print("\n[5/5] Writing tables and card...")
-    for name, rel in TABLE_PATHS.items():
-        tables[name].to_parquet(staging / rel, index=False)
-        written = pd.read_parquet(staging / rel)
-        _check(len(written) == len(tables[name]), f"{rel}: wrote {len(written)} rows")
-        summary.append(f"{rel}: {len(written):,} rows, {(staging / rel).stat().st_size:,} bytes")
-    (staging / "README.md").write_text(render_card(collection, tables), encoding="utf-8")
-    summary.append(f"README.md: {(staging / 'README.md').stat().st_size:,} bytes")
+    import pyarrow as pa
+
+    paths = {"pairs": write_pairs(tables["pairs"], files, build, shard_bytes)}
+    for name in CONFIGS[1:]:
+        paths[name] = write_table(tables[name], build, name)
+    summary.extend(check_written(paths, tables, files))
+    chunking = int(pa.__version__.split(".")[0]) >= 21
+    summary.append(f"pyarrow {pa.__version__}: content-defined chunking "
+                   f"{'on' if chunking else 'off (needs pyarrow 21+)'}; audio bytes uncompressed, "
+                   f"other columns zstd; {PAIRS_ROW_GROUP_SIZE} pairs per row group")
+    (build / "README.md").write_text(render_card(collection, tables), encoding="utf-8")
+    summary.append(f"README.md: {(build / 'README.md').stat().st_size:,} bytes")
+
+    clear_staging(staging, collection, zip_path)
+    build.rename(staging)
+    summary.append(f"staging folder holds only this run: {sorted(p.name for p in staging.iterdir())}")
     return summary
 
 
@@ -826,6 +1140,8 @@ def _main() -> None:
     parser.add_argument("--no-zip", action="store_true", help=f"stage without {ZIP_NAME}")
     parser.add_argument("--link", choices=["symlink", "hardlink"], default="symlink",
                         help="how to place the collection and zip in the staging folder")
+    parser.add_argument("--shard-mb", type=float, default=PAIRS_SHARD_BYTES / 1e6,
+                        help="embedded audio per pairs shard in MB (default: %(default).0f)")
     args = parser.parse_args()
 
     collection = args.collection.resolve()
@@ -837,15 +1153,18 @@ def _main() -> None:
         if not zip_path.is_file():
             sys.exit(f"ERROR: {zip_path} not found; pass --zip PATH or --no-zip")
     staging = args.staging.resolve()
-    if staging == collection or collection in staging.parents:
-        sys.exit("ERROR: the staging folder must be outside the collection")
+    for folder in (staging, staging.with_name(staging.name + ".partial")):
+        for source in (collection, zip_path):
+            if source is not None and (folder == source or source in folder.parents
+                                       or folder in source.parents):
+                sys.exit(f"ERROR: the staging folder and {source} must not contain each other")
 
     print(f"Collection : {collection}")
     print(f"Zip        : {zip_path or '(not staged)'}")
     print(f"Staging    : {staging} ({args.link})")
     start = time.monotonic()
     try:
-        summary = export(collection, staging, zip_path, args.link)
+        summary = export(collection, staging, zip_path, args.link, int(args.shard_mb * 1e6))
     except ExportCheckError as error:
         sys.exit(f"\nCHECK FAILED: {error}")
     print(f"\nSUMMARY ({time.monotonic() - start:.0f} s)")

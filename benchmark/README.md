@@ -161,8 +161,8 @@ comes with the ODAQ collection (downloaded separately, see step 1) and is read f
 [export_hf.py](export_hf.py) writes a local staging folder for a Hugging Face dataset
 mirror of the collection: a dataset card rendered from [hf_dataset_card.md](hf_dataset_card.md),
 links to the unchanged `odaq-collection/` folder and `odaq-collection.zip`, and four Parquet
-tables (`metadata.parquet` with one row per pair and two audio columns, plus
-`tables/ratings.parquet`, `tables/sessions.parquet` and `tables/files.parquet`):
+configurations under `data/`: `pairs` (one row per pair, with the original reference and
+target WAV files embedded as audio columns), `ratings`, `sessions` and `files`:
 
 ```bash
 python export_hf.py --zip /path/to/odaq-collection.zip --staging /path/to/hf-staging
@@ -170,10 +170,10 @@ python export_hf.py --zip /path/to/odaq-collection.zip --staging /path/to/hf-sta
 
 Pairs come from `LOADER_REGISTRY` unchanged and ratings straight from the results CSVs.
 The script checks that every rating joins its session XML one-to-one with the same score,
-that the table sizes match the Zenodo record, and that each pair's `mean_score` equals the
-pooled mean `evaluate.py` uses; it stops at the first failed check. It writes only the
-local folder; uploading it is a separate step. Its tests run with
-`python -m unittest discover -s tests`.
+that the table sizes match the Zenodo record, that each pair's `mean_score` equals the
+pooled mean `evaluate.py` uses, and that every embedded WAV matches its file's SHA-256; it
+stops at the first failed check. It writes only the local folder; uploading it is a
+separate step. Its tests run with `python -m unittest discover -s tests`.
 
 
 ## How Results Are Reported

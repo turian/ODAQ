@@ -5,6 +5,9 @@ Run from the benchmark/ folder:
     python -m unittest discover -s tests
 """
 
+import hashlib
+import json
+import os
 import sys
 import tempfile
 import unittest
@@ -89,6 +92,12 @@ class TestParseSession(SessionTestCase):
         self.assertEqual(session["age"], "30")
         self.assertEqual(len(test_files), 3)
         self.assertEqual(test_files[1]["comment"], "muffle")
+
+    def test_missing_attribute_fails(self):
+        path = write_session(self.root / "sub" / "cohort", "E001")
+        path.write_text(path.read_text().replace(' referencePlays="7"', ""))
+        with self.assertRaisesRegex(ExportCheckError, "has no referencePlays"):
+            export_hf.parse_session(path, self.root)
 
     def test_unknown_attribute_fails(self):
         path = write_session(self.root / "sub" / "cohort", "E001")
@@ -238,6 +247,7 @@ class TestCheckCounts(unittest.TestCase):
             "EXPECTED_SESSIONS": {"dir": 1},
             "EXPECTED_NUM_FILES": 2,
             "EXPECTED_NUM_WAVS": 1,
+            "EXPECTED_RATING_ROWS": 6,
         }
 
     def check(self, pairs: pd.DataFrame, ratings: pd.DataFrame, csv_rows: int) -> list[str]:
@@ -252,6 +262,16 @@ class TestCheckCounts(unittest.TestCase):
         pairs, ratings = export_hf.attach_ratings(make_pairs(), make_ratings().drop(index=5))
         with self.assertRaisesRegex(ExportCheckError, r"\[1, 2\] ratings each"):
             self.check(pairs, ratings, 5)
+
+    def test_csv_row_count_fails(self):
+        with self.assertRaisesRegex(ExportCheckError, "7 CSV rows, expected 6"):
+            self.check(self.pairs, self.ratings, 7)
+
+    def test_count_csv_rows_is_independent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "a.csv").write_text('score,item\n1.0,"x, y"\n\n2.0,z\n')
+            with mock.patch.object(export_hf, "rating_sources", return_value=[("a.csv", "g")]):
+                self.assertEqual(export_hf.count_csv_rows(Path(tmp)), 2)
 
     def test_duplicated_csv_row_fails(self):
         ratings = pd.concat([self.ratings, self.ratings.iloc[[0]]], ignore_index=True)
@@ -279,6 +299,140 @@ class TestOtherChecks(unittest.TestCase):
             export_hf.check_columns(pd.DataFrame(columns=["a", "x"]), ["a", "b", "c"], "t")
         with self.assertRaises(ExportCheckError):
             export_hf.check_columns(pd.DataFrame(columns=["c", "a"]), ["a", "b", "c"], "t")
+
+
+
+# ---------------------------------------------------------------------------
+# Staging folder safety
+# ---------------------------------------------------------------------------
+
+class TestLinkInto(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.staging = self.root / "staging"
+        self.staging.mkdir()
+        self.source = self.root / "src" / "odaq-collection"
+        (self.source / "sub").mkdir(parents=True)
+        (self.source / "sub" / "a.wav").write_bytes(b"audio")
+        self.zip = self.root / "src" / "odaq-collection.zip"
+        self.zip.write_bytes(b"zip")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_collection_inside_staging_is_refused(self):
+        collection = self.staging / "odaq-collection"
+        self.source.rename(collection)
+        with self.assertRaisesRegex(ExportCheckError, "would replace"):
+            export_hf.link_into(collection, collection, "symlink")
+        self.assertEqual((collection / "sub" / "a.wav").read_bytes(), b"audio")
+        self.assertFalse(collection.is_symlink())
+
+    def test_zip_inside_staging_is_refused(self):
+        zip_path = self.staging / "odaq-collection.zip"
+        self.zip.rename(zip_path)
+        with self.assertRaisesRegex(ExportCheckError, "would replace"):
+            export_hf.link_into(zip_path, zip_path, "hardlink")
+        self.assertEqual(zip_path.read_bytes(), b"zip")
+
+    def test_foreign_folder_and_file_are_kept(self):
+        foreign = self.staging / "odaq-collection"
+        (foreign / "sub").mkdir(parents=True)
+        (foreign / "sub" / "a.wav").write_bytes(b"other")
+        with self.assertRaisesRegex(ExportCheckError, "not a link made by export_hf.py"):
+            export_hf.link_into(self.source, foreign, "symlink")
+        self.assertEqual((foreign / "sub" / "a.wav").read_bytes(), b"other")
+        (self.staging / "odaq-collection.zip").write_bytes(b"other zip")
+        with self.assertRaisesRegex(ExportCheckError, "not a link made by export_hf.py"):
+            export_hf.link_into(self.zip, self.staging / "odaq-collection.zip", "symlink")
+        self.assertEqual((self.staging / "odaq-collection.zip").read_bytes(), b"other zip")
+
+    def test_earlier_links_are_replaced(self):
+        destination = self.staging / "odaq-collection"
+        for first, second in [("symlink", "hardlink"), ("hardlink", "symlink"), ("symlink", "symlink")]:
+            export_hf.link_into(self.source, destination, first)
+            export_hf.link_into(self.source, destination, second)
+            self.assertEqual((destination / "sub" / "a.wav").read_bytes(), b"audio")
+            export_hf.link_into(self.zip, self.staging / "odaq-collection.zip", first)
+            export_hf.link_into(self.zip, self.staging / "odaq-collection.zip", second)
+        self.assertEqual((self.source / "sub" / "a.wav").read_bytes(), b"audio")
+        self.assertEqual(self.zip.read_bytes(), b"zip")
+
+    def test_clear_staging(self):
+        export_hf.link_into(self.source, self.staging / "odaq-collection", "hardlink")
+        export_hf.link_into(self.zip, self.staging / "odaq-collection.zip", "symlink")
+        (self.staging / "data" / "pairs").mkdir(parents=True)
+        (self.staging / "README.md").write_text("card")
+        export_hf.clear_staging(self.staging, self.source, self.zip)
+        self.assertFalse(self.staging.exists())
+        self.assertEqual((self.source / "sub" / "a.wav").read_bytes(), b"audio")
+        self.assertEqual(self.zip.read_bytes(), b"zip")
+
+    def test_clear_staging_refuses_unknown_files(self):
+        (self.staging / "metadata.parquet").write_bytes(b"old")
+        with self.assertRaisesRegex(ExportCheckError, "did not write"):
+            export_hf.clear_staging(self.staging, self.source, self.zip)
+        self.assertTrue((self.staging / "metadata.parquet").exists())
+
+
+# ---------------------------------------------------------------------------
+# Parquet output
+# ---------------------------------------------------------------------------
+
+class TestWritePairs(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.staging = Path(self.tmp.name)
+        rows, files = [], []
+        for i in range(25):
+            for kind in ("ref", "tgt"):
+                rel = f"odaq-collection/sub/exp/item{i}/{kind}.wav"
+                data = os.urandom(1000 + i)
+                (self.staging / rel).parent.mkdir(parents=True, exist_ok=True)
+                (self.staging / rel).write_bytes(data)
+                files.append({"path": rel, "subset": "sub", "size": len(data), "crc32": "",
+                              "sha256": hashlib.sha256(data).hexdigest()})
+            rows.append({
+                "reference_file_name": f"odaq-collection/sub/exp/item{i}/ref.wav",
+                "target_file_name": f"odaq-collection/sub/exp/item{i}/tgt.wav",
+                "pair_id": f"odaq-collection/sub/exp/item{i}/tgt.wav", "subset": "sub",
+                "benchmark_subset": None, "experiment": "exp", "item": f"item{i}", "condition": "Q1",
+                "process": None, "method_group": "m", "is_anchor": False, "in_benchmark": True,
+                "sample_rate": 48000, "num_ratings": 3, "mean_score": 50.5,
+            })
+        self.pairs = pd.DataFrame(rows)[export_hf.PAIRS_COLUMNS]
+        self.files = pd.DataFrame(files)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_shards_row_groups_features_and_bytes(self):
+        import pyarrow.parquet as pq
+
+        paths = export_hf.write_pairs(self.pairs, self.files, self.staging, shard_bytes=20_000)
+        self.assertEqual([p.name for p in paths],
+                         [f"test-{i:05d}-of-00003.parquet" for i in range(3)])
+        export_hf.check_written({"pairs": paths}, {"pairs": self.pairs}, self.files)
+        paths = export_hf.write_pairs(self.pairs, self.files, self.staging)
+        self.assertEqual([p.name for p in paths], ["test-00000-of-00001.parquet"])
+        self.assertEqual(sorted(p.name for p in paths[0].parent.iterdir()), [paths[0].name])
+        parquet = pq.ParquetFile(paths[0])
+        self.assertEqual([parquet.metadata.row_group(g).num_rows
+                          for g in range(parquet.metadata.num_row_groups)], [10, 10, 5])
+        features = json.loads(parquet.schema_arrow.metadata[b"huggingface"])["info"]["features"]
+        self.assertEqual(features["target"], {"_type": "Audio"})
+        self.assertEqual(features["mean_score"], {"dtype": "float64", "_type": "Value"})
+        column = parquet.metadata.row_group(0).column(0)
+        self.assertEqual((column.path_in_schema, column.compression), ("reference.bytes", "UNCOMPRESSED"))
+        cell = parquet.read_row_group(0, columns=["target"]).to_pylist()[0]["target"]
+        self.assertEqual(cell["path"], "odaq-collection/sub/exp/item0/tgt.wav")
+        self.assertEqual(cell["bytes"], (self.staging / cell["path"]).read_bytes())
+
+    def test_changed_file_fails(self):
+        (self.staging / "odaq-collection/sub/exp/item3/ref.wav").write_bytes(b"changed")
+        with self.assertRaisesRegex(ExportCheckError, "SHA-256 differs"):
+            export_hf.write_pairs(self.pairs, self.files, self.staging)
 
 
 if __name__ == "__main__":
