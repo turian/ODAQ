@@ -81,6 +81,25 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         body = server.payload
+        if mode in ("416-same", "416-other"):  # Range not satisfiable, with the size we serve
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{len(body) + (mode == '416-other')}")
+            self.end_headers()
+            return
+        if mode.startswith("nolength"):  # whole file, no Content-Length, close to end it
+            body = {"nolength": body, "nolength-short": body[: len(body) // 2],
+                    "nolength-long": body + b"x" * 1000}[mode]
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if mode == "badstart":  # claims a Range answer but always sends from byte 0
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes 0-{len(body) - 1}/{len(body)}")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if mode == "wrong":
             body = bytes(b ^ 0xFF for b in body[:64]) + body[64:]
         start = 0
@@ -105,6 +124,7 @@ class _Server:
     def __init__(self, payload: bytes):
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self.httpd.payload, self.httpd.plan, self.httpd.requests = payload, [], []
+        self.httpd.handle_error = lambda *args: None  # clients may hang up early on purpose
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/odaq-collection.zip"
         threading.Thread(target=self.httpd.serve_forever, args=(0.05,), daemon=True).start()
 
@@ -201,6 +221,73 @@ class DownloadTests(_Case):
         self.assertEqual(self.run_main(), 1)
         self.assertEqual(len(self.server.requests), 1)
         self.assertIn("HTTP 404", self.stderr)
+
+    @property
+    def part(self) -> Path:
+        return self.zip.with_name(self.zip.name + ".part")
+
+    def test_no_length_resumes_without_truncating(self):
+        self.part.write_bytes(ZIP[:60_000])
+        self.server.plan.append("nolength")
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.zip.read_bytes(), ZIP)
+
+    def test_no_length_short_body_stops_and_keeps_partial(self):
+        # Shorter than the partial file: no request makes progress, nothing is truncated.
+        self.part.write_bytes(ZIP[:len(ZIP) * 3 // 4])
+        self.server.plan.extend(["nolength-short"] * 10)
+        self.assertEqual(self.run_main("--retries", "2"), 1)
+        self.assertEqual(len(self.server.requests), 3)
+        self.assertEqual(self.part.read_bytes(), ZIP[:len(ZIP) * 3 // 4])
+        self.assertIn("is kept in", self.stderr)
+
+    def test_no_length_short_body_counts_progress_once(self):
+        # Longer than the partial file: the first request extends it, the rest are failures.
+        self.part.write_bytes(ZIP[:60_000])
+        self.server.plan.extend(["nolength-short"] * 10)
+        self.assertEqual(self.run_main("--retries", "2"), 1)
+        self.assertEqual(len(self.server.requests), 4)
+        self.assertEqual(self.part.read_bytes(), ZIP[:len(ZIP) // 2])
+
+    def test_no_length_long_body_is_not_the_same_zip(self):
+        self.part.write_bytes(ZIP[:60_000])
+        self.server.plan.extend(["nolength-long"] * 10)
+        self.assertEqual(self.run_main(), 1)
+        self.assertIn("not the same zip", self.stderr)
+        self.assertEqual(len(self.server.requests), 1)
+        kept = self.part.read_bytes()  # never written past the pinned size
+        self.assertTrue(60_000 <= len(kept) <= len(ZIP) and ZIP.startswith(kept))
+        self.assertFalse(self.zip.exists())
+
+    def test_416_with_other_size_keeps_partial(self):
+        self.part.write_bytes(ZIP[:60_000])
+        self.server.plan.append("416-other")
+        self.assertEqual(self.run_main(), 1)
+        self.assertIn("not the same zip", self.stderr)
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertEqual(self.part.read_bytes(), ZIP[:60_000])
+
+    def test_416_with_same_size_starts_over(self):
+        self.part.write_bytes(ZIP[:60_000])
+        self.server.plan.append("416-same")
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.server.requests, ["bytes=60000-", None])
+        self.assertEqual(self.zip.read_bytes(), ZIP)
+
+    def test_lost_partial_does_not_reset_retries(self):
+        # Every resume gets 416 (partial deleted) and every fresh request drops halfway:
+        # writing bytes again that were already there once is not progress, so it stops.
+        self.part.write_bytes(ZIP[:60_000])
+        self.server.plan.extend(["416-same", "truncate"] * 10)
+        self.assertEqual(self.run_main("--retries", "2"), 1)
+        self.assertEqual(len(self.server.requests), 5)
+
+    def test_206_from_wrong_offset_rejected(self):
+        self.part.write_bytes(ZIP[:60_000])
+        self.server.plan.append("badstart")
+        self.assertEqual(self.run_main(), 1)
+        self.assertIn("unexpected Content-Range", self.stderr)
+        self.assertEqual(self.part.read_bytes(), ZIP[:60_000])
 
     def test_wrong_size_rejected_before_download(self):
         archive = replace(self.archive, size=len(ZIP) + 1)

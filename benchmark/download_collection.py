@@ -145,22 +145,31 @@ def _retry_after(headers: Any) -> float | None:
     return max((when - datetime.now(timezone.utc)).total_seconds(), 0.0)
 
 
-def _content_range(value: str | None) -> tuple[int, int] | None:
-    """Parse `bytes <start>-<end>/<total>` into (start, total), or None."""
+def _content_range(value: str | None) -> tuple[int | None, int] | None:
+    """Parse `bytes <start>-<end>/<total>` or `bytes */<total>` into (start, total), or None."""
     try:
         _, rest = value.split(" ", 1)
         span, total = rest.split("/", 1)
-        return int(span.split("-", 1)[0]), int(total)
+        start = None if span.strip() == "*" else int(span.split("-", 1)[0])
+        return start, int(total)
     except (AttributeError, ValueError):
         return None
+
+
+def _not_same_zip(url: str, served: str, size: int) -> CollectionError:
+    return CollectionError(f"{url} serves {served} bytes, but the pinned archive has {size:,} "
+                           f"bytes; this is not the same zip")
 
 
 def download(url: str, part: Path, size: int, retries: int = 8, backoff: float = 5.0) -> None:
     """Download `url` into `part`, resuming from the bytes already there.
 
-    Retries on HTTP 403, 429 and 5xx and on dropped connections, waiting for the
-    server's Retry-After when it sends one. The retry count resets whenever a
-    request delivers data, so a slow but working download is never abandoned.
+    Asks for the missing bytes with a Range request. A server that ignores Range
+    sends the whole file; its first bytes are then skipped, so the partial file is
+    never truncated. Retries on HTTP 403, 429 and 5xx and on dropped connections,
+    waiting for the server's Retry-After when it sends one. The retry count resets
+    only when a request makes the partial file longer than before, so a slow but
+    working download is never abandoned and a broken one always stops.
 
     Args:
         url: Source URL (http, https or file).
@@ -174,6 +183,7 @@ def download(url: str, part: Path, size: int, retries: int = 8, backoff: float =
             keeps failing after `retries` retries.
     """
     failures = 0
+    best = part.stat().st_size if part.exists() else 0  # longest partial file so far
     while True:
         have = part.stat().st_size if part.exists() else 0
         if have == size:
@@ -182,28 +192,33 @@ def download(url: str, part: Path, size: int, retries: int = 8, backoff: float =
             part.unlink()
             have = 0
         request = urllib.request.Request(url, headers={"Range": f"bytes={have}-"} if have else {})
-        wrote = 0
+        wrote, status = 0, None
         try:
             with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
                 status = response.status or 200  # file:// responses have no status
+                header = response.headers.get("Content-Range")
                 if status == 206:
-                    span = _content_range(response.headers.get("Content-Range"))
+                    span = _content_range(header)
                     if span is None or span[0] != have:
                         raise CollectionError(f"{url} answered a Range request with an unexpected "
-                                              f"Content-Range: {response.headers.get('Content-Range')}")
-                    total, mode = span[1], "ab"
+                                              f"Content-Range: {header}")
+                    total, skip = span[1], 0
                 else:
-                    if have:
-                        print(f"  {url} does not resume downloads; starting again from 0 bytes",
-                              file=sys.stderr)
                     length = response.headers.get("Content-Length")
-                    total, mode, have = (int(length) if length else size), "wb", 0
-                if total != size:
-                    raise CollectionError(f"{url} serves {total:,} bytes, but the pinned archive has "
-                                          f"{size:,} bytes; this is not the same zip")
+                    total, skip = (int(length) if length else None), have
+                    if have:
+                        print(f"  {url} does not resume downloads; skipping the first "
+                              f"{_format_bytes(have)} it sends", file=sys.stderr)
+                if total is not None and total != size:
+                    raise _not_same_zip(url, f"{total:,}", size)
                 progress = _Progress(size, have)
-                with open(part, mode) as f:
+                with open(part, "ab") as f:
                     while chunk := response.read(CHUNK_SIZE):
+                        if skip:
+                            dropped = min(skip, len(chunk))
+                            chunk, skip = chunk[dropped:], skip - dropped
+                        if have + wrote + len(chunk) > size:
+                            raise _not_same_zip(url, f"more than {size:,}", size)
                         try:
                             f.write(chunk)
                         except OSError as error:  # e.g. disk full: retrying will not help
@@ -215,19 +230,27 @@ def download(url: str, part: Path, size: int, retries: int = 8, backoff: float =
                     return
                 raise http.client.IncompleteRead(b"", size - have - wrote)
         except urllib.error.HTTPError as error:
-            if error.code == 416:  # the partial file does not fit this source; start over
-                part.unlink(missing_ok=True)
+            if error.code == 416:  # Range not satisfiable: does this source have another size?
+                span = _content_range(error.headers.get("Content-Range"))
+                if span is not None and span[1] != size:
+                    raise _not_same_zip(url, f"{span[1]:,}", size) from error
+                if span is not None:  # same size, yet our partial file does not fit: start over
+                    part.unlink(missing_ok=True)
             elif error.code not in (403, 429) and error.code < 500:
                 raise CollectionError(f"{url} answered HTTP {error.code} {error.reason}") from error
             reason, wait = f"HTTP {error.code}", _retry_after(error.headers)
         except (OSError, http.client.HTTPException) as error:
             reason, wait = f"{type(error).__name__}: {error}", None
-        failures = 0 if wrote else failures + 1
+        if have + wrote > best or (status == 206 and wrote):
+            best, failures = max(best, have + wrote), 0
+        else:
+            failures += 1
         if failures > retries:
-            raise CollectionError(
-                f"Download failed after {retries} retries ({reason}). The partial download is kept "
-                f"in {part}; run the same command later to resume it, or pass --url with a mirror "
-                f"of the same zip.")
+            kept = (f"The partial download ({_format_bytes(part.stat().st_size)}) is kept in "
+                    f"{part}; run the same command later to resume it"
+                    if part.exists() and part.stat().st_size else "Run the same command later")
+            raise CollectionError(f"Download failed after {retries} retries ({reason}). {kept}, "
+                                  f"or pass --url with a mirror of the same zip.")
         if wait is None:
             wait = backoff * 2 ** max(failures - 1, 0)
         wait = min(wait, MAX_WAIT)
