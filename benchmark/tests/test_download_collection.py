@@ -308,7 +308,7 @@ class UnsafeZipTests(_Case):
         offset = data.index(ENTRIES["odaq-collection/2025-aes/item/target.wav"][:32])
         data[offset] ^= 0xFF
         self.server.httpd.payload = bytes(data)
-        self._assert_rejected(_archive_for(bytes(data), ENTRIES, self.server.url), "CRC")
+        self._assert_rejected(_archive_for(bytes(data), ENTRIES, self.server.url), "CRC check failed")
 
 
 # ---------------------------------------------------------------------------

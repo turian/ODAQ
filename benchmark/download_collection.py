@@ -148,7 +148,7 @@ def _retry_after(headers: Any) -> float | None:
 def _content_range(value: str | None) -> tuple[int, int] | None:
     """Parse `bytes <start>-<end>/<total>` into (start, total), or None."""
     try:
-        unit, rest = value.split(" ", 1)
+        _, rest = value.split(" ", 1)
         span, total = rest.split("/", 1)
         return int(span.split("-", 1)[0]), int(total)
     except (AttributeError, ValueError):
@@ -204,7 +204,10 @@ def download(url: str, part: Path, size: int, retries: int = 8, backoff: float =
                 progress = _Progress(size, have)
                 with open(part, mode) as f:
                     while chunk := response.read(CHUNK_SIZE):
-                        f.write(chunk)
+                        try:
+                            f.write(chunk)
+                        except OSError as error:  # e.g. disk full: retrying will not help
+                            raise CollectionError(f"Cannot write {part}: {error}") from error
                         wrote += len(chunk)
                         progress.update(have + wrote)
                 progress.update(have + wrote, final=True)
