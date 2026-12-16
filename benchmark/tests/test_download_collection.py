@@ -163,6 +163,10 @@ class _Case(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    def listing(self) -> list[str]:
+        """Names in the test folder, without the unpack lock file."""
+        return sorted(p.name for p in self.dir.iterdir() if p.name != ".odaq-collection-unpack.lock")
+
     def run_main(self, *args: str, archive: dc.Archive | None = None) -> int:
         with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()) as err:
             code = dc.main(["--root", str(self.root), *args], archive or self.archive)
@@ -183,7 +187,7 @@ class DownloadTests(_Case):
         self.assertFalse(self.zip.with_name(self.zip.name + ".part").exists())
         for name, data in ENTRIES.items():
             self.assertEqual((self.dir / name).read_bytes(), data)
-        self.assertEqual(sorted(p.name for p in self.dir.iterdir()),
+        self.assertEqual(self.listing(),
                          ["odaq-collection", "odaq-collection.zip"])  # no temp folder left
 
     def test_resume_after_truncation(self):
@@ -411,9 +415,59 @@ class OfflineTests(_Case):
         stale = self.dir / ".odaq-collection-unpack-stale"
         stale.mkdir()
         self.assertEqual(self.run_main(), 0, self.stderr)
-        self.assertEqual(sorted(p.name for p in self.dir.iterdir()),
+        self.assertEqual(self.listing(),
                          ["odaq-collection", "odaq-collection.zip"])
         self.assertEqual(len(self.server.requests), 1)
+
+    def test_live_unpack_survives_a_concurrent_run(self):
+        self.assertEqual(self.run_main(), 0)
+        live = self.dir / ".odaq-collection-unpack-live"
+        (live / "odaq-collection").mkdir(parents=True)
+        with dc._unpack_lock(self.root) as held:  # as if another process were unpacking
+            self.assertTrue(held)
+            with mock.patch("sys.stdout", io.StringIO()) as out:
+                self.assertEqual(dc.main(["--root", str(self.root)], self.archive), 0)
+        self.assertTrue((live / "odaq-collection").is_dir())
+        self.assertIn("another run is unpacking", out.getvalue())
+        self.assertEqual(self.run_main(), 0)  # lock released: now it is a leftover
+        self.assertFalse(live.exists())
+
+    def test_unpack_holds_the_lock(self):
+        seen = []
+        extractall = zipfile.ZipFile.extractall
+
+        def probe(zf, path, *args, **kwargs):
+            with dc._unpack_lock(self.root, wait=False) as held:
+                seen.append(held)
+            extractall(zf, path, *args, **kwargs)
+
+        with mock.patch.object(zipfile.ZipFile, "extractall", probe):
+            self.assertEqual(self.run_main(), 0)
+        self.assertEqual(seen, [False])
+
+    def test_leftover_that_cannot_be_removed_is_reported(self):
+        self.assertEqual(self.run_main(), 0)
+        (self.dir / ".odaq-collection-unpack-stuck").mkdir()
+        with mock.patch.object(dc.shutil, "rmtree", side_effect=PermissionError("denied")), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(dc.main(["--root", str(self.root)], self.archive), 0)
+        self.assertIn("Could not remove", out.getvalue())
+        self.assertNotIn("Removed", out.getvalue())
+
+    def test_incomplete_unpack_keeps_previous_folder(self):
+        self.assertEqual(self.run_main(), 0)
+        (self.root / "marker").write_text("old")
+        extractall = zipfile.ZipFile.extractall
+
+        def lose_a_file(zf, path, *args, **kwargs):
+            extractall(zf, path, *args, **kwargs)
+            (Path(path) / "odaq-collection" / "subset_references.csv").unlink()
+
+        with mock.patch.object(zipfile.ZipFile, "extractall", lose_a_file):
+            self.assertEqual(self.run_main("--force"), 1)
+        self.assertIn("unpacked tree is incomplete", self.stderr)
+        self.assertEqual((self.root / "marker").read_text(), "old")
+        self.assertEqual(self.listing(), ["odaq-collection", "odaq-collection.zip"])
 
     def test_interrupt_after_moving_old_folder_restores_it(self):
         self.assertEqual(self.run_main(), 0)
@@ -429,7 +483,7 @@ class OfflineTests(_Case):
             with self.assertRaises(KeyboardInterrupt):
                 self.run_main("--force")
         self.assertEqual((self.root / "marker").read_text(), "old")
-        self.assertEqual(sorted(p.name for p in self.dir.iterdir()),
+        self.assertEqual(self.listing(),
                          ["odaq-collection", "odaq-collection.zip"])
 
     def test_broken_symlink_root_is_refused(self):
@@ -478,7 +532,7 @@ class UnsafeZipTests(_Case):
         self.assertIn(message, self.stderr)
         self.assertFalse(self.root.exists())
         self.assertFalse((self.dir / "evil.txt").exists())
-        self.assertEqual([p.name for p in self.dir.iterdir()], ["odaq-collection.zip"])
+        self.assertEqual(self.listing(), ["odaq-collection.zip"])
 
     def test_dotdot_entry_rejected(self):
         self._assert_rejected(self._serve({**ENTRIES, "odaq-collection/../evil.txt": b"x"}),

@@ -34,12 +34,19 @@ import urllib.parse
 import urllib.request
 import zipfile
 import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import config
+
+try:
+    import fcntl  # POSIX; without it, leftovers of a killed unpack are not cleaned up
+except ImportError:
+    fcntl = None
 
 # ---------------------------------------------------------------------------
 # Pinned archive
@@ -170,10 +177,11 @@ def download(url: str, part: Path, size: int, retries: int = 8, backoff: float =
 
     Asks for the missing bytes with a Range request. A server that ignores Range,
     or answers it from an earlier offset, has the bytes the partial file already
-    holds skipped, so the partial file is never truncated. Retries on HTTP 403, 429 and 5xx and on dropped connections,
-    waiting for the server's Retry-After when it sends one. The retry count resets
-    only when a request makes the partial file longer than before, so a slow but
-    working download is never abandoned and a broken one always stops.
+    holds skipped, so the partial file is never truncated. Retries on HTTP 403, 429
+    and 5xx and on dropped connections, waiting for the server's Retry-After when it
+    sends one. The retry count resets only when a request makes the partial file
+    longer than before, so a slow but working download is never abandoned and a
+    broken one always stops.
 
     Args:
         url: Source URL (http, https or file).
@@ -365,36 +373,80 @@ def _unpack_prefix(root: Path) -> str:
     return f".{root.name}-unpack-"
 
 
+@contextmanager
+def _unpack_lock(root: Path, wait: bool = True) -> Iterator[bool | None]:
+    """Hold an exclusive lock on `.<root>-unpack.lock` beside `root`.
+
+    `extract` holds it while its temporary folder exists, so that another run never
+    mistakes that folder for the leftover of a killed unpack.
+
+    Args:
+        root: Unpacked collection folder.
+        wait: Wait for the lock; otherwise give up at once if another run holds it.
+
+    Yields:
+        True while the lock is held, False if `wait` is False and another run holds
+        it, None where file locks are not available (no fcntl).
+    """
+    if fcntl is None:
+        yield None
+        return
+    with open(root.parent / f".{root.name}-unpack.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 def recover_interrupted(root: Path) -> None:
     """Clean up after an `extract` that was killed, e.g. with SIGKILL.
 
-    `extract` works in hidden `.<root>-unpack-*` folders beside `root`. If one is
-    left over and `root` is missing, the run was killed between moving the previous
-    `root` aside and renaming the new one into place: the previous folder is moved
-    back. Every leftover temporary folder is then deleted.
+    `extract` works in hidden `.<root>-unpack-*` folders beside `root` and holds the
+    unpack lock while it does. If such a folder exists and the lock is free, the run
+    that made it is gone. If `root` is missing too, that run was killed between
+    moving the previous `root` aside and renaming the new one into place, so the
+    previous folder is moved back. The leftover folders are then deleted. If another
+    run holds the lock, or file locks are not available, nothing is touched.
 
     Args:
         root: Unpacked collection folder.
     """
-    if not root.parent.is_dir():
+    pattern = _unpack_prefix(root) + "*"
+    if not root.parent.is_dir() or not any(root.parent.glob(pattern)):
         return
-    for tmp in sorted(root.parent.glob(_unpack_prefix(root) + "*")):
-        if not tmp.is_dir() or tmp.is_symlink():
-            continue
-        previous = tmp / "previous"
-        if previous.is_dir() and not (root.exists() or root.is_symlink()):
-            os.rename(previous, root)
-            print(f"Restored {root} from an interrupted unpack")
-        shutil.rmtree(tmp, ignore_errors=True)
-        print(f"Removed {tmp}, left by an interrupted unpack")
+    with _unpack_lock(root, wait=False) as held:
+        if not held:
+            why = ("another run is unpacking" if held is False
+                   else "file locks are not available on this system")
+            print(f"  Leaving {root.parent / pattern} alone: {why}")
+            return
+        for tmp in sorted(root.parent.glob(pattern)):
+            if not tmp.is_dir() or tmp.is_symlink():
+                continue
+            previous = tmp / "previous"
+            if previous.is_dir() and not (root.exists() or root.is_symlink()):
+                print(f"Restoring {root} from {previous}, left aside by an interrupted unpack")
+                os.rename(previous, root)
+            try:
+                shutil.rmtree(tmp)
+            except OSError as error:
+                print(f"  Could not remove {tmp}, left by an interrupted unpack: {error}")
+            else:
+                print(f"Removed {tmp}, left by an interrupted unpack")
 
 
 def extract(zip_path: Path, root: Path, archive: Archive) -> None:
     """Unpack a verified zip so that `root` holds the contents of `archive.top_dir`.
 
     Runs the zip's CRC test and `check_members` first, unpacks into a temporary
-    folder beside `root`, then renames it into place. An existing `root` is replaced
-    only after the new folder is complete.
+    folder beside `root` while holding the unpack lock, verifies the unpacked tree
+    (`verify_folder`), then renames it into place. An existing `root` is replaced
+    only after the new folder is complete and verified.
 
     Args:
         zip_path: Verified zip.
@@ -402,10 +454,11 @@ def extract(zip_path: Path, root: Path, archive: Archive) -> None:
         archive: Pinned layout facts.
 
     Raises:
-        CollectionError: The zip fails its CRC test or has an unsafe entry.
+        CollectionError: The zip fails its CRC test, has an unsafe entry, or
+            unpacks to a tree that does not match the published collection.
     """
     root.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zip_path) as zf:
+    with zipfile.ZipFile(zip_path) as zf, _unpack_lock(root):
         check_members(zf, archive.top_dir)
         print(f"Testing CRCs of {len(zf.infolist())} zip entries...")
         bad = zf.testzip()
@@ -415,6 +468,11 @@ def extract(zip_path: Path, root: Path, archive: Archive) -> None:
         try:
             print(f"Unpacking to {tmp}...")
             zf.extractall(tmp)
+            try:
+                verify_folder(tmp / archive.top_dir, archive, zip_path)
+            except CollectionError as error:
+                raise CollectionError(f"The unpacked tree is incomplete; {root} was left "
+                                      f"unchanged.\n{error}") from error
             old = tmp / "previous"
             try:
                 if root.exists():
@@ -713,8 +771,7 @@ def main(argv: list[str] | None = None, archive: Archive = ODAQ_COLLECTION) -> i
             verify_folder(root, archive, zip_path)
         else:
             fetch_zip(zip_path, archive, args.url, force=args.force, retries=args.retries)
-            extract(zip_path, root, archive)
-            verify_folder(root, archive, zip_path)
+            extract(zip_path, root, archive)  # verifies the tree before moving it into place
         if args.manifest is not None:
             write_manifest(root, args.manifest, archive, zip_path)
     except (CollectionError, OSError, zipfile.BadZipFile) as error:
