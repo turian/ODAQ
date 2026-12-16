@@ -1,0 +1,474 @@
+"""
+test_download_collection.py — tests for download_collection.py against a local HTTP server.
+
+Run from the benchmark/ folder:
+
+    python -m unittest discover -s tests
+
+Each test serves a small synthetic zip from a thread on 127.0.0.1 and pins its own
+size and MD5, so no test touches the network or needs the real collection.
+"""
+
+import hashlib
+import io
+import os
+import random
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+import zipfile
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import download_collection as dc  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+def _make_zip(entries: dict[str, bytes], links: tuple[str, ...] = ()) -> bytes:
+    """Build a stored (uncompressed) zip like the published one; `links` become symlink entries."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+        for name in links:
+            info = zipfile.ZipInfo(name)
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(info, "/etc/passwd")
+    return buffer.getvalue()
+
+
+def _archive_for(data: bytes, entries: dict[str, bytes], url: str = "") -> dc.Archive:
+    """Pin an Archive to a synthetic zip, as ODAQ_COLLECTION pins the published one."""
+    files = {n: d for n, d in entries.items() if not n.endswith("/")}
+    return dc.Archive(url=url, size=len(data), md5=hashlib.md5(data).hexdigest(),
+                      top_dir="odaq-collection", file_count=len(files),
+                      total_bytes=sum(len(d) for d in files.values()), pairs=0, wavs=0)
+
+
+RNG = random.Random(0)
+ENTRIES = {
+    "odaq-collection/subset_references.csv": b"subset,summary\n",
+    "odaq-collection/2025-aes/item/reference.wav": RNG.randbytes(300_000),
+    "odaq-collection/2025-aes/item/target.wav": RNG.randbytes(200_000),
+}
+ZIP = _make_zip(ENTRIES)
+
+
+class _Handler(BaseHTTPRequestHandler):
+    """Serves `server.payload` with Range support; `server.plan` scripts failures per request."""
+
+    def log_message(self, *args):  # keep test output clean
+        pass
+
+    def do_GET(self):
+        server = self.server
+        server.requests.append(self.headers.get("Range"))
+        mode = server.plan.pop(0) if server.plan else "ok"
+        if mode == "403":
+            self.send_response(403)
+            self.send_header("Retry-After", "0")
+            self.end_headers()
+            return
+        if mode == "404":
+            self.send_error(404)
+            return
+        body = server.payload
+        if mode in ("416-same", "416-other"):  # Range not satisfiable, with the size we serve
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{len(body) + (mode == '416-other')}")
+            self.end_headers()
+            return
+        if mode.startswith("nolength"):  # whole file, no Content-Length, close to end it
+            body = {"nolength": body, "nolength-short": body[: len(body) // 2],
+                    "nolength-long": body + b"x" * 1000}[mode]
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if mode == "badstart":  # claims a Range answer but always sends from byte 0
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes 0-{len(body) - 1}/{len(body)}")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if mode == "wrong":
+            body = bytes(b ^ 0xFF for b in body[:64]) + body[64:]
+        start = 0
+        header = self.headers.get("Range")
+        if header and mode != "norange":
+            start = int(header.split("=")[1].split("-")[0])
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{len(body)}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Length", str(len(body) - start))
+        self.end_headers()
+        chunk = body[start:]
+        if mode == "truncate":  # drop the connection halfway through
+            chunk = chunk[: len(chunk) // 2]
+        self.wfile.write(chunk)
+
+
+class _Server:
+    """A local HTTP server in a thread, serving one payload."""
+
+    def __init__(self, payload: bytes):
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.httpd.payload, self.httpd.plan, self.httpd.requests = payload, [], []
+        self.httpd.handle_error = lambda *args: None  # clients may hang up early on purpose
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/odaq-collection.zip"
+        threading.Thread(target=self.httpd.serve_forever, args=(0.05,), daemon=True).start()
+
+    @property
+    def requests(self) -> list:
+        return self.httpd.requests
+
+    @property
+    def plan(self) -> list:
+        return self.httpd.plan
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class _Case(unittest.TestCase):
+    """Temporary folder, a server for ZIP, and no real sleeping or proxies."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.root = self.dir / "odaq-collection"
+        self.zip = self.dir / "odaq-collection.zip"
+        self.server = _Server(ZIP)
+        self.addCleanup(self.server.close)
+        self.archive = _archive_for(ZIP, ENTRIES, self.server.url)
+        self.sleeps = []
+        for patcher in (mock.patch.object(dc.time, "sleep", self.sleeps.append),
+                        mock.patch.dict(os.environ, {"no_proxy": "*", "NO_PROXY": "*"})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_main(self, *args: str, archive: dc.Archive | None = None) -> int:
+        with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()) as err:
+            code = dc.main(["--root", str(self.root), *args], archive or self.archive)
+        self.stderr = err.getvalue()
+        return code
+
+
+# ---------------------------------------------------------------------------
+# Download
+# ---------------------------------------------------------------------------
+
+class DownloadTests(_Case):
+
+    def test_cold_download_unpacks_layout(self):
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.server.requests, [None])
+        self.assertEqual(self.zip.read_bytes(), ZIP)
+        self.assertFalse(self.zip.with_name(self.zip.name + ".part").exists())
+        for name, data in ENTRIES.items():
+            self.assertEqual((self.dir / name).read_bytes(), data)
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()),
+                         ["odaq-collection", "odaq-collection.zip"])  # no temp folder left
+
+    def test_resume_after_truncation(self):
+        self.server.plan.extend(["truncate"])
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertIsNone(self.server.requests[0])
+        self.assertEqual(self.server.requests[1], f"bytes={len(ZIP) // 2}-")
+        self.assertEqual(self.zip.read_bytes(), ZIP)
+
+    def test_resume_existing_part_file(self):
+        self.zip.with_name(self.zip.name + ".part").write_bytes(ZIP[:12_345])
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.server.requests, ["bytes=12345-"])
+        self.assertEqual(self.zip.read_bytes(), ZIP)
+
+    def test_server_without_range_restarts(self):
+        self.zip.with_name(self.zip.name + ".part").write_bytes(ZIP[:12_345])
+        self.server.plan.append("norange")
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.zip.read_bytes(), ZIP)
+
+    def test_retry_after_403(self):
+        self.server.plan.extend(["403", "403"])
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(len(self.server.requests), 3)
+        self.assertEqual(self.sleeps, [0.0, 0.0])  # waited exactly Retry-After: 0
+        self.assertEqual(self.zip.read_bytes(), ZIP)
+
+    def test_gives_up_after_bounded_retries(self):
+        self.server.plan.extend(["403"] * 10)
+        self.assertEqual(self.run_main("--retries", "2"), 1)
+        self.assertEqual(len(self.server.requests), 3)
+        self.assertIn("--url", self.stderr)
+        self.assertFalse(self.zip.exists())
+
+    def test_not_found_fails_without_retry(self):
+        self.server.plan.append("404")
+        self.assertEqual(self.run_main(), 1)
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertIn("HTTP 404", self.stderr)
+
+    @property
+    def part(self) -> Path:
+        return self.zip.with_name(self.zip.name + ".part")
+
+    def test_no_length_resumes_without_truncating(self):
+        self.part.write_bytes(ZIP[:60_000])
+        self.server.plan.append("nolength")
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.zip.read_bytes(), ZIP)
+
+    def test_no_length_short_body_stops_and_keeps_partial(self):
+        # Shorter than the partial file: no request makes progress, nothing is truncated.
+        self.part.write_bytes(ZIP[:len(ZIP) * 3 // 4])
+        self.server.plan.extend(["nolength-short"] * 10)
+        self.assertEqual(self.run_main("--retries", "2"), 1)
+        self.assertEqual(len(self.server.requests), 3)
+        self.assertEqual(self.part.read_bytes(), ZIP[:len(ZIP) * 3 // 4])
+        self.assertIn("is kept in", self.stderr)
+
+    def test_no_length_short_body_counts_progress_once(self):
+        # Longer than the partial file: the first request extends it, the rest are failures.
+        self.part.write_bytes(ZIP[:60_000])
+        self.server.plan.extend(["nolength-short"] * 10)
+        self.assertEqual(self.run_main("--retries", "2"), 1)
+        self.assertEqual(len(self.server.requests), 4)
+        self.assertEqual(self.part.read_bytes(), ZIP[:len(ZIP) // 2])
+
+    def test_no_length_long_body_is_not_the_same_zip(self):
+        self.part.write_bytes(ZIP[:60_000])
+        self.server.plan.extend(["nolength-long"] * 10)
+        self.assertEqual(self.run_main(), 1)
+        self.assertIn("not the same zip", self.stderr)
+        self.assertEqual(len(self.server.requests), 1)
+        kept = self.part.read_bytes()  # never written past the pinned size
+        self.assertTrue(60_000 <= len(kept) <= len(ZIP) and ZIP.startswith(kept))
+        self.assertFalse(self.zip.exists())
+
+    def test_416_with_other_size_keeps_partial(self):
+        self.part.write_bytes(ZIP[:60_000])
+        self.server.plan.append("416-other")
+        self.assertEqual(self.run_main(), 1)
+        self.assertIn("not the same zip", self.stderr)
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertEqual(self.part.read_bytes(), ZIP[:60_000])
+
+    def test_416_with_same_size_starts_over(self):
+        self.part.write_bytes(ZIP[:60_000])
+        self.server.plan.append("416-same")
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.server.requests, ["bytes=60000-", None])
+        self.assertEqual(self.zip.read_bytes(), ZIP)
+
+    def test_lost_partial_does_not_reset_retries(self):
+        # Every resume gets 416 (partial deleted) and every fresh request drops halfway:
+        # writing bytes again that were already there once is not progress, so it stops.
+        self.part.write_bytes(ZIP[:60_000])
+        self.server.plan.extend(["416-same", "truncate"] * 10)
+        self.assertEqual(self.run_main("--retries", "2"), 1)
+        self.assertEqual(len(self.server.requests), 5)
+
+    def test_206_from_wrong_offset_rejected(self):
+        self.part.write_bytes(ZIP[:60_000])
+        self.server.plan.append("badstart")
+        self.assertEqual(self.run_main(), 1)
+        self.assertIn("unexpected Content-Range", self.stderr)
+        self.assertEqual(self.part.read_bytes(), ZIP[:60_000])
+
+    def test_wrong_size_rejected_before_download(self):
+        archive = replace(self.archive, size=len(ZIP) + 1)
+        self.assertEqual(self.run_main(archive=archive), 1)
+        self.assertIn("not the same zip", self.stderr)
+
+    def test_md5_mismatch_rejected_and_old_copy_kept(self):
+        self.assertEqual(self.run_main(), 0)
+        before = {p: p.stat().st_mtime_ns for p in self.dir.rglob("*")}
+        self.server.plan.append("wrong")
+        self.assertEqual(self.run_main("--force"), 1)
+        self.assertIn("MD5 mismatch", self.stderr)
+        self.assertEqual(self.zip.read_bytes(), ZIP)
+        self.assertEqual({p: p.stat().st_mtime_ns for p in self.dir.rglob("*")}, before)
+
+    def test_bad_existing_zip_is_reported_not_replaced(self):
+        self.zip.write_bytes(ZIP[:100] + bytes([ZIP[100] ^ 0xFF]) + ZIP[101:])
+        self.assertEqual(self.run_main(), 1)
+        self.assertIn("MD5 mismatch", self.stderr)
+        self.assertEqual(self.server.requests, [])
+
+    def test_mirror_gives_same_zip(self):
+        mirror = self.dir / "mirror" / "odaq-collection.zip"
+        mirror.parent.mkdir()
+        mirror.write_bytes(ZIP)
+        self.assertEqual(self.run_main("--url", mirror.as_uri()), 0)
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(dc._md5(self.zip), self.archive.md5)
+
+    def test_force_replaces_with_verified_copy(self):
+        self.assertEqual(self.run_main(), 0)
+        (self.root / "stale.txt").write_text("old")
+        self.assertEqual(self.run_main("--force"), 0)
+        self.assertFalse((self.root / "stale.txt").exists())
+
+
+# ---------------------------------------------------------------------------
+# Offline reuse
+# ---------------------------------------------------------------------------
+
+class OfflineTests(_Case):
+
+    def test_reuse_makes_no_requests(self):
+        self.assertEqual(self.run_main(), 0)
+        self.server.requests.clear()
+        with mock.patch.object(dc.urllib.request, "urlopen", side_effect=AssertionError("network")):
+            self.assertEqual(self.run_main(), 0)  # unpacked folder
+            dc.shutil.rmtree(self.root)
+            self.assertEqual(self.run_main(), 0)  # zip only
+            self.zip.unlink()
+            self.assertEqual(self.run_main(), 0)  # folder only
+        self.assertEqual(self.server.requests, [])
+
+    def test_modified_folder_fails_verification(self):
+        self.assertEqual(self.run_main(), 0)
+        (self.root / "2025-aes" / "item" / "target.wav").write_bytes(b"short")
+        self.assertEqual(self.run_main(), 1)
+        self.assertIn("size", self.stderr)
+
+    def test_manifest_matches_zip(self):
+        self.assertEqual(self.run_main("--manifest", str(self.dir / "files.csv")), 0)
+        lines = (self.dir / "files.csv").read_text().splitlines()
+        self.assertEqual(lines[0], "path,subset,size,crc32,sha256")
+        self.assertEqual(len(lines), 1 + self.archive.file_count)
+        name = "odaq-collection/2025-aes/item/target.wav"
+        data = ENTRIES[name]
+        self.assertIn(f"{name},2025-aes,{len(data)},", "\n".join(lines))
+        self.assertIn(hashlib.sha256(data).hexdigest(), "\n".join(lines))
+
+
+# ---------------------------------------------------------------------------
+# Unsafe zip entries
+# ---------------------------------------------------------------------------
+
+class UnsafeZipTests(_Case):
+
+    def _serve(self, entries: dict[str, bytes], links: tuple[str, ...] = ()) -> dc.Archive:
+        data = _make_zip(entries, links)
+        self.server.httpd.payload = data
+        return _archive_for(data, {**entries, **{n: b"/etc/passwd" for n in links}}, self.server.url)
+
+    def _assert_rejected(self, archive: dc.Archive, message: str):
+        self.assertEqual(self.run_main(archive=archive), 1)
+        self.assertIn(message, self.stderr)
+        self.assertFalse(self.root.exists())
+        self.assertFalse((self.dir / "evil.txt").exists())
+        self.assertEqual([p.name for p in self.dir.iterdir()], ["odaq-collection.zip"])
+
+    def test_dotdot_entry_rejected(self):
+        self._assert_rejected(self._serve({**ENTRIES, "odaq-collection/../evil.txt": b"x"}),
+                              "escapes the target folder")
+
+    def test_absolute_entry_rejected(self):
+        self._assert_rejected(self._serve({**ENTRIES, "/tmp/evil.txt": b"x"}), "absolute")
+
+    def test_symlink_entry_rejected(self):
+        self._assert_rejected(self._serve(ENTRIES, links=("odaq-collection/link.wav",)),
+                              "symbolic link")
+
+    def test_entry_outside_top_folder_rejected(self):
+        self._assert_rejected(self._serve({**ENTRIES, "evil.txt": b"x"}), "outside odaq-collection/")
+
+    def test_crc_error_rejected(self):
+        data = bytearray(ZIP)
+        offset = data.index(ENTRIES["odaq-collection/2025-aes/item/target.wav"][:32])
+        data[offset] ^= 0xFF
+        self.server.httpd.payload = bytes(data)
+        self._assert_rejected(_archive_for(bytes(data), ENTRIES, self.server.url), "CRC check failed")
+
+
+# ---------------------------------------------------------------------------
+# Inventory check
+# ---------------------------------------------------------------------------
+
+try:
+    import soundfile
+    import numpy as np
+except ImportError:  # --check needs the benchmark's own dependencies
+    soundfile = None
+
+
+class _FakeLoader:
+    """Two pairs that share one reference, like the subset loaders in dataloaders.py."""
+
+    def __init__(self, root: Path):
+        self.root = root
+
+    def pairs(self) -> list[dict]:
+        item = self.root / "subset" / "item"
+        return [{"target_wav": str(item / f"{name}.wav"), "ref_wav": str(item / "reference.wav")}
+                for name in ("a", "b")]
+
+
+@unittest.skipIf(soundfile is None, "soundfile is not installed")
+class CheckTests(unittest.TestCase):
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        item = self.root / "subset" / "item"
+        item.mkdir(parents=True)
+        for name in ("reference", "a", "b"):
+            soundfile.write(item / f"{name}.wav", np.zeros((480, 2)), 48_000, subtype="PCM_24")
+        self.archive = replace(_archive_for(b"", {}), pairs=2, wavs=3)
+
+    def check(self) -> tuple[bool, str]:
+        with mock.patch("sys.stdout", io.StringIO()) as out:
+            ok = dc.check_collection(self.root, self.archive, {"fake": _FakeLoader})
+        return ok, out.getvalue()
+
+    def test_complete_folder_passes(self):
+        ok, out = self.check()
+        self.assertTrue(ok, out)
+        self.assertIn("fake: 2 pairs, 3 WAVs, 0 problems", out)
+        self.assertNotIn("WARNING", out)
+
+    def test_missing_wav_fails(self):
+        (self.root / "subset" / "item" / "b.wav").unlink()
+        ok, out = self.check()
+        self.assertFalse(ok)
+        self.assertIn("missing: subset/item/b.wav", out)
+
+    def test_length_mismatch_fails(self):
+        soundfile.write(self.root / "subset" / "item" / "a.wav", np.zeros((479, 2)), 48_000)
+        ok, out = self.check()
+        self.assertFalse(ok)
+        self.assertIn("subset/item/a.wav", out)
+
+    def test_count_difference_is_a_warning(self):
+        self.archive = replace(self.archive, pairs=3)
+        ok, out = self.check()
+        self.assertTrue(ok)
+        self.assertIn("WARNING", out)
+
+    def test_check_does_not_modify_files(self):
+        before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.root.rglob("*.wav")}
+        self.check()
+        self.assertEqual({p: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.root.rglob("*.wav")},
+                         before)
+
+
+if __name__ == "__main__":
+    unittest.main()
