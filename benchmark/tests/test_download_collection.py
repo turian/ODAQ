@@ -442,7 +442,8 @@ class CheckTests(unittest.TestCase):
     def test_complete_folder_passes(self):
         ok, out = self.check()
         self.assertTrue(ok, out)
-        self.assertIn("fake: 2 pairs, 3 WAVs, 0 problems", out)
+        self.assertIn("fake: 2 pairs, 3 WAVs, 0 problems, 0 pairs with notes", out)
+        self.assertNotIn("NOTE", out)
         self.assertNotIn("WARNING", out)
 
     def test_missing_wav_fails(self):
@@ -451,11 +452,37 @@ class CheckTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("missing: subset/item/b.wav", out)
 
-    def test_length_mismatch_fails(self):
-        soundfile.write(self.root / "subset" / "item" / "a.wav", np.zeros((479, 2)), 48_000)
+    def test_unreadable_wav_fails(self):
+        (self.root / "subset" / "item" / "reference.wav").write_bytes(b"not a wav")
         ok, out = self.check()
         self.assertFalse(ok)
-        self.assertIn("subset/item/a.wav", out)
+        self.assertIn("unreadable: subset/item/reference.wav", out)
+
+    def test_length_difference_is_a_note(self):
+        soundfile.write(self.root / "subset" / "item" / "a.wav", np.zeros((479, 2)), 48_000)
+        ok, out = self.check()
+        self.assertTrue(ok, out)
+        self.assertIn("fake: 2 pairs, 3 WAVs, 0 problems, 1 pairs with notes", out)
+        self.assertIn("fake: length differs in 1 pairs", out)
+        self.assertIn("subset/item/a.wav: 479 frames, reference 480 (-1)", out)
+
+    def test_low_rate_anchor_is_a_note(self):
+        # Like the 2025-lanzendorfer anchors: same duration, lower sample rate.
+        soundfile.write(self.root / "subset" / "item" / "a.wav", np.zeros((35, 2)), 3_500)
+        soundfile.write(self.root / "subset" / "item" / "b.wav", np.zeros((480, 1)), 48_000)
+        ok, out = self.check()
+        self.assertTrue(ok, out)
+        self.assertIn("fake: sample rate differs in 1 pairs", out)
+        self.assertIn("subset/item/a.wav: 3500 Hz, reference 48000 Hz", out)
+        self.assertIn("fake: channels differs in 1 pairs", out)
+        self.assertNotIn("length differs", out)  # 35 / 3500 Hz == 480 / 48000 Hz
+
+    def test_low_rate_and_shorter_notes_both(self):
+        soundfile.write(self.root / "subset" / "item" / "a.wav", np.zeros((30, 2)), 3_500)
+        ok, out = self.check()
+        self.assertTrue(ok, out)
+        self.assertIn("fake: sample rate differs in 1 pairs", out)
+        self.assertIn("fake: length differs in 1 pairs", out)
 
     def test_count_difference_is_a_warning(self):
         self.archive = replace(self.archive, pairs=3)

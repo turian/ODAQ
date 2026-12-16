@@ -422,12 +422,39 @@ def verify_folder(root: Path, archive: Archive, zip_path: Path | None = None) ->
 # Inventory check
 # ---------------------------------------------------------------------------
 
-def check_collection(root: Path, archive: Archive, registry: dict | None = None) -> bool:
-    """Check that every subset loader's WAV pairs exist and match in format and length.
+def _pair_notes(target: Any, ref: Any) -> list[tuple[str, str]]:
+    """Describe how a target's format and length differ from its reference's.
 
-    For each loader, every target and reference path must exist, and each target must
-    have the same sample rate, channel count and number of frames as its reference.
-    Files are only read.
+    Args:
+        target: soundfile info of the target.
+        ref: soundfile info of the reference.
+
+    Returns:
+        (kind, detail) for each difference: "sample rate", "channels" or "length".
+        Lengths are compared in frames at the same rate, else in seconds.
+    """
+    notes = []
+    if target.samplerate != ref.samplerate:
+        notes.append(("sample rate", f"{target.samplerate} Hz, reference {ref.samplerate} Hz"))
+    if target.channels != ref.channels:
+        notes.append(("channels", f"{target.channels} ch, reference {ref.channels} ch"))
+    if target.samplerate == ref.samplerate:
+        if target.frames != ref.frames:
+            notes.append(("length", f"{target.frames} frames, reference {ref.frames} "
+                                    f"({target.frames - ref.frames:+d})"))
+    elif abs(target.duration - ref.duration) > 1 / min(target.samplerate, ref.samplerate):
+        notes.append(("length", f"{target.duration:.4f} s, reference {ref.duration:.4f} s"))
+    return notes
+
+
+def check_collection(root: Path, archive: Archive, registry: dict | None = None) -> bool:
+    """Check that every subset loader's WAV pairs exist and can be read.
+
+    For each loader, every target and reference path must exist and have a readable
+    WAV header. Where a target differs from its reference in sample rate, channel
+    count or length, this is reported as a note, not an error: the published data
+    has such pairs (low-rate anchors, slightly shorter outputs), and each metric in
+    metrics.py resamples or trims as it needs. Files are only read.
 
     Args:
         root: Unpacked collection folder.
@@ -435,7 +462,7 @@ def check_collection(root: Path, archive: Archive, registry: dict | None = None)
         registry: Subset loaders by name; defaults to LOADER_REGISTRY.
 
     Returns:
-        True when no path is missing or mismatched.
+        True when no path is missing or unreadable.
     """
     import soundfile as sf
 
@@ -445,6 +472,7 @@ def check_collection(root: Path, archive: Archive, registry: dict | None = None)
     root = root.resolve()
     infos: dict[str, Any] = {}
     errors: list[str] = []
+    notes: dict[tuple[str, str], list[str]] = {}  # (subset, kind) -> examples
 
     def rel(path: str) -> str:
         return Path(path).relative_to(root).as_posix() if Path(path).is_relative_to(root) else path
@@ -471,21 +499,20 @@ def check_collection(root: Path, archive: Archive, registry: dict | None = None)
             errors.append(f"{name}: loader failed ({type(error).__name__}: {error})")
             print(f"  {name}: loader failed")
             continue
-        before = len(errors)
+        before, noted = len(errors), set()
         wavs = set()
         for pair in pairs:
             target, ref = info(pair["target_wav"]), info(pair["ref_wav"])
             wavs.update((pair["target_wav"], pair["ref_wav"]))
             if target is None or ref is None:
                 continue
-            got = (target.samplerate, target.channels, target.frames)
-            want = (ref.samplerate, ref.channels, ref.frames)
-            if got != want:
-                errors.append(f"{rel(pair['target_wav'])}: (rate, channels, frames) "
-                              f"{got} != reference {want}")
+            for kind, detail in _pair_notes(target, ref):
+                notes.setdefault((name, kind), []).append(f"{rel(pair['target_wav'])}: {detail}")
+                noted.add(pair["target_wav"])
         total_pairs += len(pairs)
         used |= wavs
-        print(f"  {name}: {len(pairs)} pairs, {len(wavs)} WAVs, {len(errors) - before} problems")
+        print(f"  {name}: {len(pairs)} pairs, {len(wavs)} WAVs, {len(errors) - before} problems, "
+              f"{len(noted)} pairs with notes")
     print(f"  TOTAL: {total_pairs} pairs, {len(used)} WAVs")
 
     formats: dict[str, int] = {}
@@ -496,6 +523,13 @@ def check_collection(root: Path, archive: Archive, registry: dict | None = None)
     for key, n in sorted(formats.items()):
         print(f"  {n:4d} WAVs: {key}")
 
+    if notes:
+        print("NOTE: these targets differ from their reference (not an error; metrics resample "
+              "or trim as needed):")
+        for (name, kind), examples in notes.items():
+            print(f"  {name}: {kind} differs in {len(examples)} pairs, e.g.")
+            for example in examples[:3]:
+                print(f"    {example}")
     if (total_pairs, len(used)) != (archive.pairs, archive.wavs):
         print(f"WARNING: expected {archive.pairs} pairs from {archive.wavs} WAVs for the pinned "
               f"release; the registry or the collection differs")
@@ -574,7 +608,8 @@ def main(argv: list[str] | None = None, archive: Archive = ODAQ_COLLECTION) -> i
     parser.add_argument("--retries", type=int, default=8,
                         help="consecutive failed requests allowed before giving up (default: 8)")
     parser.add_argument("--check", action="store_true",
-                        help="check every subset loader's WAV pairs (needs pandas and soundfile)")
+                        help="check that every subset loader's WAV files exist and can be read, and note "
+                             "format and length differences (needs pandas and soundfile)")
     parser.add_argument("--manifest", type=Path, default=None,
                         help="write a CSV of path, subset, size, CRC-32 and SHA-256 per file")
     args = parser.parse_args(argv)
