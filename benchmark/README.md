@@ -185,12 +185,17 @@ Stage with `--link hardlink` first, since `huggingface_hub` skips symlinked fold
 ```bash
 python export_hf.py --collection /path/to/odaq-collection --staging /path/to/hf-staging --link hardlink
 python publish_hf.py --staging /path/to/hf-staging --repo-id USER/ODAQ-Collection
-python publish_hf.py --staging /path/to/hf-staging --repo-id USER/ODAQ-Collection --upload --tag zenodo-23425817
+python publish_hf.py --staging /path/to/hf-staging --repo-id USER/ODAQ-Collection --manifest manifest.csv \
+    --upload --tag zenodo-23425817
 ```
 
 Before uploading, it checks that the folder holds only what `export_hf.py` writes, that the
 tree matches the folder's own `files` table (and a `download_collection.py --manifest`, if
-given with `--manifest`). The upload is split
+given with `--manifest`), and that the tree's file count and total size match the Zenodo
+record. `--upload` requires `--manifest`: since the mirror has no zip, the manifest is what
+ties the tree to Zenodo. Write it with `python download_collection.py --manifest manifest.csv`
+while Zenodo's zip (downloaded and MD5-verified by the helper) lies beside the collection
+folder (keep it until then), so every file's CRC-32 is checked against the zip. The upload is split
 into several commits and resumes when run again; nothing on the Hub is deleted. Afterwards
 every remote file's size and checksum is compared with the local one, and the commit is tagged
 only if all match. Credentials come from `huggingface_hub` (`hf auth login` or `HF_TOKEN`).

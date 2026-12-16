@@ -391,7 +391,7 @@ class TestLinkInto(unittest.TestCase):
 
     def test_old_zip_link_is_refused(self):
         (self.staging / "odaq-collection.zip").symlink_to(self.source)
-        with self.assertRaisesRegex(ExportCheckError, r"did not write: \['odaq-collection.zip'\]"):
+        with self.assertRaisesRegex(ExportCheckError, "staged by an earlier version .* no longer includes"):
             export_hf.clear_staging(self.staging, self.source, check_only=True)
 
     def test_clear_staging(self):

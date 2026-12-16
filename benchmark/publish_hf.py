@@ -3,9 +3,15 @@
 publish_hf.py — upload a staging folder written by export_hf.py to the Hugging Face Hub.
 
 Dry run by default: lists every file that would be uploaded with its size and SHA-256,
-after checking the folder against its own `files` table (and, with --manifest, against a
-manifest written by download_collection.py). Any unexpected file or any mismatch stops
-the script before anything is sent.
+after checking the folder against its own `files` table, the tree's file count and total
+size against the Zenodo record, and, with --manifest, against a manifest written by
+download_collection.py. Any unexpected file or any mismatch stops the script before
+anything is sent.
+
+The mirror does not include Zenodo's zip, so --upload requires --manifest: write it with
+`download_collection.py --manifest manifest.csv` while Zenodo's zip, downloaded and
+MD5-verified by that helper, lies beside the collection folder. Every file's CRC-32 is then
+checked against the zip, and its SHA-256 recorded, which ties the uploaded tree to Zenodo.
 
 With --upload, the repository is created if missing and the folder is uploaded with
 huggingface_hub, which splits it into several commits and resumes when run again.
@@ -19,7 +25,8 @@ authentication (`hf auth login` or the HF_TOKEN environment variable).
 Usage:
     python publish_hf.py --repo-id USER/ODAQ-Collection                  # dry run
     python publish_hf.py --repo-id USER/ODAQ-Collection --manifest manifest.csv
-    python publish_hf.py --repo-id USER/ODAQ-Collection --upload --private --tag zenodo-23425817
+    python publish_hf.py --repo-id USER/ODAQ-Collection --manifest manifest.csv --upload --private \
+        --tag zenodo-23425817
 """
 
 import argparse
@@ -33,7 +40,8 @@ from pathlib import Path
 from typing import Any
 
 import config
-from export_hf import CONFIGS, DATA_DIR, TREE_NAME, UPLOAD_CACHE, ZENODO_DOI
+from download_collection import ODAQ_COLLECTION
+from export_hf import CONFIGS, DATA_DIR, OLD_ZIP_NAME, OLD_ZIP_REFUSAL, TREE_NAME, UPLOAD_CACHE, ZENODO_DOI
 
 # ---------------------------------------------------------------------------
 # Settings
@@ -210,16 +218,18 @@ def plan_upload(staging: Path, manifest: Path | None = None) -> list[StagedFile]
     Args:
         staging: Staging folder written by export_hf.py.
         manifest: Optional manifest from download_collection.py to compare the tree with.
+            Required for an upload (see main).
 
     Returns:
         One StagedFile per file, sorted by path.
 
     Raises:
         PublishCheckError: A file is unexpected, missing or differs from the files table
-            or the manifest.
+            or the manifest, or the tree's file count or total size differs from Zenodo's.
     """
     paths = list_staged(staging)
-    problems = [f"{p}: unexpected file (not written by export_hf.py)" for p in paths if classify(p) is None]
+    problems = [OLD_ZIP_REFUSAL if p == OLD_ZIP_NAME else f"{p}: unexpected file (not written by export_hf.py)"
+                for p in paths if classify(p) is None]
     if CARD_NAME not in paths:
         problems.append(f"{CARD_NAME}: missing")
     problems += check_shards(paths)
@@ -238,6 +248,10 @@ def plan_upload(staging: Path, manifest: Path | None = None) -> list[StagedFile]
     tree = {f.path: (f.size, f.sha256) for f in plan if f.kind == "tree"}
     files_table = _records(read_files_table(staging))
     problems = compare_listing(tree, files_table, "staging folder", "files table")
+    count, size = len(tree), sum(s for s, _ in tree.values())
+    if (count, size) != (ODAQ_COLLECTION.file_count, ODAQ_COLLECTION.total_bytes):
+        problems.append(f"{TREE_NAME}/: {count:,} files with {size:,} bytes, the Zenodo record has "
+                        f"{ODAQ_COLLECTION.file_count:,} files with {ODAQ_COLLECTION.total_bytes:,} bytes")
     if manifest is not None:
         problems += compare_listing(_records(read_manifest(manifest)), files_table, "manifest", "files table")
     _fail(problems, "the staging folder does not match its own records")
@@ -431,12 +445,18 @@ def main(argv: list[str] | None = None, api: Any = None) -> int:
     parser.add_argument("--staging", type=Path, default=config.HF_STAGING_DIR,
                         help="staging folder written by export_hf.py (default: config.HF_STAGING_DIR)")
     parser.add_argument("--manifest", type=Path, default=None,
-                        help="also compare the tree with this download_collection.py manifest")
+                        help="compare the tree with this manifest, written by `download_collection.py "
+                             "--manifest` with Zenodo's zip beside the folder so every CRC-32 is "
+                             "checked against the zip (required with --upload)")
     parser.add_argument("--upload", action="store_true",
                         help="upload, verify and tag (without it, only list what would be uploaded)")
     parser.add_argument("--private", action="store_true", help="create the repository as private")
     parser.add_argument("--tag", default=None, help="tag the verified commit, e.g. zenodo-23425817")
     args = parser.parse_args(argv)
+    if args.upload and args.manifest is None:
+        parser.error("--upload requires --manifest: the mirror has no zip, so only a manifest from "
+                     "`download_collection.py --manifest`, written with Zenodo's zip beside the folder, "
+                     "ties the tree to Zenodo")
 
     staging = args.staging.resolve()
     print(f"Staging    : {staging}")

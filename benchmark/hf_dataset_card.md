@@ -90,10 +90,10 @@ All paths in the tables are relative to the root of this repository.
 ## Quickstart
 
 > [!WARNING]
-> A plain `hf download turian/ODAQ-Collection` or `snapshot_download()` with no pattern fetches
-> **both** the unpacked tree (about 3.3 GB) **and** the Parquet configurations (about 4.3 GB).
-> Always pass `--include` (or `allow_patterns`) for the files you want, or use `load_dataset`
-> for the configurations.
+> A plain `hf download turian/ODAQ-Collection --repo-type dataset` or `snapshot_download()` with
+> no pattern fetches **both** the unpacked tree (about 3.3 GB) **and** the Parquet
+> configurations (about 4.3 GB). Always pass `--include` (or `allow_patterns`) for the files you
+> want, or use `load_dataset` for the configurations.
 
 The snippets pin the revision `zenodo-23425817`, which mirrors Zenodo record 23425817.
 
@@ -115,6 +115,30 @@ that:
 ```bash
 git clone https://github.com/turian/ODAQ && cd ODAQ/benchmark
 python download_collection.py --root /path/to/odaq-collection --check
+```
+
+Point `--root` at the folder you downloaded: if it does not exist, the helper downloads the
+collection from Zenodo instead.
+
+To check each downloaded file against the SHA-256 recorded in the `files` configuration (run
+it in the `--local-dir`; files you did not download are skipped):
+
+```python
+import hashlib
+from pathlib import Path
+
+import pandas as pd
+
+files = pd.read_parquet("hf://datasets/turian/ODAQ-Collection@zenodo-23425817/data/files",
+                        columns=["path", "sha256"])
+checked, differ = 0, []
+for path, sha256 in zip(files["path"], files["sha256"]):
+    if Path(path).is_file():
+        with open(path, "rb") as f:
+            checked += 1
+            if hashlib.file_digest(f, "sha256").hexdigest() != sha256:
+                differ.append(path)
+print(f"{checked} files checked, {len(differ)} differ: {differ}")
 ```
 
 Then point the unchanged benchmark at the tree:

@@ -79,6 +79,12 @@ BOOL_COLUMNS = {"is_anchor", "in_benchmark"}
 UPLOAD_CACHE = ".cache"
 # Everything a staging folder may hold; an earlier staging folder with anything else is left alone.
 STAGED_NAMES = {"README.md", DATA_DIR, TREE_NAME, UPLOAD_CACHE}
+# Earlier versions staged Zenodo's zip; the mirror no longer includes it, so a staging folder
+# that still holds it is refused with this explanation.
+OLD_ZIP_NAME = "odaq-collection.zip"
+OLD_ZIP_REFUSAL = (f"{OLD_ZIP_NAME} was staged by an earlier version of export_hf.py; the mirror no "
+                   f"longer includes Zenodo's zip. Remove that link (the zip itself is elsewhere) "
+                   f"or choose a new staging folder")
 
 # Results CSV -> folder holding its listening-test session XMLs.
 SESSION_DIRS = {
@@ -1023,6 +1029,7 @@ def clear_staging(folder: Path, collection: Path, check_only: bool = False) -> N
         return
     _check(folder.is_dir() and not folder.is_symlink(), f"{folder} is not a folder")
     unknown = sorted(p.name for p in folder.iterdir() if p.name not in STAGED_NAMES)
+    _check(OLD_ZIP_NAME not in unknown, f"{folder}: {OLD_ZIP_REFUSAL}")
     _check(not unknown, f"{folder} holds files this script did not write: {unknown}; "
                         f"choose a new staging folder")
     remove_link(folder / TREE_NAME, collection, check_only)

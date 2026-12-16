@@ -64,6 +64,13 @@ class StagingTestCase(unittest.TestCase):
         (self.staging / "data/pairs/test-00001-of-00002.parquet").write_bytes(b"pairs 1")
         (self.staging / "data/ratings/test-00000-of-00001.parquet").write_bytes(b"ratings")
         (self.staging / "data/sessions/test-00000-of-00001.parquet").write_bytes(b"sessions")
+        self.manifest = self.root / "manifest.csv"
+        files_table(TREE).assign(subset="", crc32="0").to_csv(self.manifest, index=False)
+        # The fixture tree stands in for the Zenodo record.
+        record = SimpleNamespace(file_count=len(TREE), total_bytes=sum(len(b) for b in TREE.values()))
+        patch = mock.patch.object(publish_hf, "ODAQ_COLLECTION", record)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -91,12 +98,19 @@ class TestPlanUpload(StagingTestCase):
                          (len(TREE[wav]), sha256(TREE[wav]), git_oid(TREE[wav])))
 
     def test_manifest_that_matches(self):
-        manifest = self.root / "manifest.csv"
-        files_table(TREE).assign(subset="", crc32="0").to_csv(manifest, index=False)
-        self.assertEqual(len(self.plan(manifest=manifest)), 9)
+        self.assertEqual(len(self.plan(manifest=self.manifest)), 9)
+
+    def test_tree_must_match_the_zenodo_record(self):
+        with mock.patch.object(publish_hf, "ODAQ_COLLECTION",
+                               SimpleNamespace(file_count=len(TREE), total_bytes=1)):
+            self.assertRefused("3 files with .* bytes, the Zenodo record has 3 files with 1 bytes")
+
+    def test_old_zip_is_refused_with_an_explanation(self):
+        (self.staging / "odaq-collection.zip").write_bytes(b"PK")
+        self.assertRefused("staged by an earlier version .* no longer includes Zenodo's zip")
 
     def test_unexpected_files_are_refused(self):
-        for path in ["notes.txt", "odaq-collection.zip", "data/pairs/extra.parquet",
+        for path in ["notes.txt", "data/pairs/extra.parquet",
                      "data/other/test-00000-of-00001.parquet",
                      ".DS_Store", ".cache/other/file"]:
             with self.subTest(path=path):
@@ -301,12 +315,24 @@ class TestMain(StagingTestCase):
         (self.staging / "notes.txt").write_text("x")
         api = mock.Mock()
         with mock.patch("sys.stderr"):
-            self.assertEqual(self.run_main("--repo-id", "user/mirror", "--upload", api=api), 1)
+            self.assertEqual(self.run_main("--repo-id", "user/mirror", "--manifest", str(self.manifest),
+                                           "--upload", api=api), 1)
+        self.assertEqual(api.mock_calls, [])
+
+    def test_upload_requires_a_manifest(self):
+        api = mock.Mock()
+        with mock.patch("sys.stderr") as stderr, mock.patch.object(publish_hf, "plan_upload") as plan:
+            with self.assertRaises(SystemExit) as exit_:
+                self.run_main("--repo-id", "user/mirror", "--upload", api=api)
+        self.assertEqual(exit_.exception.code, 2)
+        self.assertIn("--upload requires --manifest", "".join(str(c) for c in stderr.mock_calls))
+        plan.assert_not_called()
         self.assertEqual(api.mock_calls, [])
 
     def test_upload(self):
         api = FakeApi()
-        self.assertEqual(self.run_main("--repo-id", "user/mirror", "--upload", "--private",
+        self.assertEqual(self.run_main("--repo-id", "user/mirror", "--manifest", str(self.manifest),
+                                       "--upload", "--private",
                                        "--tag", "zenodo-1", api=api), 0)
         self.assertEqual(api.tags, {"zenodo-1": "commit2"})
 
