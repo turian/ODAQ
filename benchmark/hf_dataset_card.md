@@ -121,8 +121,8 @@ python download_collection.py --root /path/to/odaq-collection --check
 Point `--root` at the folder you downloaded: if it does not exist, the helper downloads the
 collection from Zenodo instead.
 
-To check each downloaded file against the SHA-256 recorded in the `files` configuration (run
-it in the `--local-dir`; files you did not download are skipped). It needs Python 3.11 or newer
+To check each downloaded file against the SHA-256 recorded in the `files` configuration, run
+this in the `--local-dir`; files you did not download are skipped. It needs Python 3.11 or newer
 (`hashlib.file_digest`) and `pip install pandas pyarrow huggingface_hub` for the `hf://` path:
 
 ```python

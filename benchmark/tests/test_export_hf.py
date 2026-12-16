@@ -318,17 +318,21 @@ class TestAudioHeaders(unittest.TestCase):
 
 class TestHardening(unittest.TestCase):
     def test_durations_report_longer_and_shorter_targets(self):
-        files = pd.DataFrame({"path": ["r.wav", "short.wav", "long.wav", "anchor.wav"],
-                              "sample_rate": [48000, 48000, 48000, 3500],
-                              "frames": [48000, 47520, 48480, 3500]})
-        pairs = pd.DataFrame({"pair_id": ["short", "long", "anchor"],
-                              "reference_file_name": ["r.wav"] * 3,
-                              "target_file_name": ["short.wav", "long.wav", "anchor.wav"],
-                              "reference_sample_rate": [48000] * 3,
-                              "target_sample_rate": [48000, 48000, 3500]})
+        # "near" and "anchor" both differ from their reference by 5 samples at 48 kHz
+        # (0.104 ms): more than one frame at 48 kHz, less than one at the anchor's 3,500 Hz.
+        files = pd.DataFrame({"path": ["r.wav", "r5.wav", "short.wav", "long.wav", "near.wav", "anchor.wav"],
+                              "sample_rate": [48000, 48000, 48000, 48000, 48000, 3500],
+                              "frames": [48000, 48005, 47520, 48480, 47995, 3500]})
+        pairs = pd.DataFrame({"pair_id": ["short", "long", "near", "anchor"],
+                              "reference_file_name": ["r.wav", "r.wav", "r.wav", "r5.wav"],
+                              "target_file_name": ["short.wav", "long.wav", "near.wav", "anchor.wav"],
+                              "reference_sample_rate": [48000] * 4,
+                              "target_sample_rate": [48000, 48000, 48000, 3500]})
+        self.assertLess(1 / 48000, 5 / 48000)
+        self.assertLess(5 / 48000, 1 / 3500)
         line = export_hf.describe_durations(pairs, files)
-        self.assertIn("more than a frame: 2, target minus reference -10.0 to +10.0 ms", line)
-        self.assertNotIn("anchor", line)
+        self.assertIn("more than a frame: 3, target minus reference -10.0 to +10.0 ms", line)
+        self.assertTrue(line.endswith(": short, long, near"), line)
 
     def test_missing_evaluate_fails_unless_allowed(self):
         with mock.patch.dict(sys.modules, {"evaluate": None}):
@@ -362,10 +366,29 @@ class TestProgress(unittest.TestCase):
 
     def test_plain_lines_when_redirected(self):
         lines = self.run_progress(tty=False, tqdm_installed=True).splitlines()
+        self.assertEqual(sum(line.endswith(", done") for line in lines), 1)  # not repeated by close()
         self.assertRegex(lines[0], r"^  hashing: 1\.00 GB of 2\.00 GB \(50%\), \d+ s, \d+ MB/s, ETA (\d+ s|unknown)$")
         self.assertEqual(lines[1], "  a message")
         self.assertRegex(lines[-1], r"^  hashing: 2\.00 GB of 2\.00 GB \(100%\), .*, done$")
         self.assertNotIn("\r", "".join(lines))
+
+    def test_nothing_to_do_prints_nothing(self):
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdout", out), \
+                mock.patch.object(export_hf, "_terminal_width", return_value=110):
+            with export_hf.Progress("re-reading embedded audio", 0.0):
+                pass
+        self.assertEqual(out.getvalue(), "")
+
+    def test_failed_check_closes_the_display(self):
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdout", out), \
+                mock.patch.object(export_hf, "_terminal_width", return_value=0):
+            with self.assertRaises(ExportCheckError):
+                with export_hf.Progress("hashing", 2e9) as progress:
+                    progress.update(1e9)
+                    export_hf._check(False, "failed")
+        self.assertIn("1.00 GB of 2.00 GB (50%)", out.getvalue())
 
     def test_plain_lines_without_tqdm(self):
         self.assertIn("(100%)", self.run_progress(tty=True, tqdm_installed=False))
@@ -483,6 +506,15 @@ class TestLinkInto(unittest.TestCase):
         export_hf.clear_staging(self.staging, self.source, check_only=True)
         self.assertTrue((self.staging / "odaq-collection").is_symlink())
         self.assertTrue((self.staging / "README.md").exists())
+
+    def test_export_without_evaluate_refuses_before_building(self):
+        with mock.patch.dict(sys.modules, {"evaluate": None}), \
+                mock.patch.object(export_hf, "build_files_table") as build_files_table:
+            with self.assertRaisesRegex(ExportCheckError, "cannot import evaluate.py"):
+                export_hf.export(self.source, self.staging, "symlink")
+        build_files_table.assert_not_called()
+        self.assertFalse(self.staging.with_name("staging.partial").exists())
+        self.assertEqual(list(self.staging.iterdir()), [])  # the empty fixture folder, untouched
 
     def test_export_refuses_before_building(self):
         (self.staging / "metadata.parquet").write_bytes(b"old")
