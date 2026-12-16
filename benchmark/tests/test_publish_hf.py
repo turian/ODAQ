@@ -5,7 +5,12 @@ Run from the benchmark/ folder:
     python -m unittest discover -s tests
 """
 
+import fnmatch
+import glob
 import hashlib
+import importlib.util
+import io
+import logging
 import shutil
 import sys
 import tempfile
@@ -31,6 +36,7 @@ TREE = {
     "odaq-collection/2025-aes/item/reference.wav": b"RIFF reference audio",
     "odaq-collection/2025-aes/item/target.wav": b"RIFF target audio",
 }
+ZIP_MD5 = "0123456789abcdef0123456789abcdef"
 
 
 def sha256(data: bytes) -> str:
@@ -65,9 +71,9 @@ class StagingTestCase(unittest.TestCase):
         (self.staging / "data/ratings/test-00000-of-00001.parquet").write_bytes(b"ratings")
         (self.staging / "data/sessions/test-00000-of-00001.parquet").write_bytes(b"sessions")
         self.manifest = self.root / "manifest.csv"
-        files_table(TREE).assign(subset="", crc32="0").to_csv(self.manifest, index=False)
+        files_table(TREE).assign(subset="", crc32="0", zip_md5=ZIP_MD5).to_csv(self.manifest, index=False)
         # The fixture tree stands in for the Zenodo record.
-        record = SimpleNamespace(file_count=len(TREE), total_bytes=sum(len(b) for b in TREE.values()))
+        record = SimpleNamespace(file_count=len(TREE), total_bytes=sum(len(b) for b in TREE.values()), md5=ZIP_MD5)
         patch = mock.patch.object(publish_hf, "ODAQ_COLLECTION", record)
         patch.start()
         self.addCleanup(patch.stop)
@@ -102,7 +108,7 @@ class TestPlanUpload(StagingTestCase):
 
     def test_tree_must_match_the_zenodo_record(self):
         with mock.patch.object(publish_hf, "ODAQ_COLLECTION",
-                               SimpleNamespace(file_count=len(TREE), total_bytes=1)):
+                               SimpleNamespace(file_count=len(TREE), total_bytes=1, md5=ZIP_MD5)):
             self.assertRefused("3 files with .* bytes, the Zenodo record has 3 files with 1 bytes")
 
     def test_old_zip_is_refused_with_an_explanation(self):
@@ -164,6 +170,72 @@ class TestPlanUpload(StagingTestCase):
         self.assertRefused("README.md: missing")
 
 
+class TestManifestMarker(StagingTestCase):
+    def test_marked_manifest(self):
+        self.assertEqual(publish_hf.check_manifest_marker(self.manifest), [])
+
+    def test_older_manifest_asks_for_a_rerun(self):
+        files_table(TREE).assign(subset="", crc32="0").to_csv(self.manifest, index=False)
+        problems = "\n".join(publish_hf.check_manifest_marker(self.manifest))
+        self.assertIn("older download_collection.py", problems)
+        self.assertIn("re-run `python download_collection.py --root /path/to/odaq-collection --manifest "
+                      "manifest.csv` with Zenodo's zip beside the collection folder", problems)
+
+    def test_manifest_written_without_the_zip(self):
+        for marker in ["", "f" * 32]:
+            with self.subTest(marker=marker):
+                files_table(TREE).assign(zip_md5=marker).to_csv(self.manifest, index=False)
+                problems = "\n".join(publish_hf.check_manifest_marker(self.manifest))
+                self.assertIn("3 of 3 rows were not checked against Zenodo's zip", problems)
+                self.assertIn("re-run", problems)
+
+
+# ---------------------------------------------------------------------------
+# Progress
+# ---------------------------------------------------------------------------
+
+class TestProgress(unittest.TestCase):
+    def run_progress(self, **kwargs) -> str:
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()):
+            progress = publish_hf.Progress(interval=0, **kwargs)
+            progress.update_to(kwargs["total"] // 2, "a note")
+            progress.close()
+        return out.getvalue()
+
+    def test_plain_lines_when_not_a_terminal(self):
+        lines = self.run_progress(desc="listing", total=100, unit="files").splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertRegex(lines[0], r"listing: 50 / 100 files \(50%\), .* files/s, \d+ s, ETA \d+ s; a note")
+        self.assertRegex(lines[1], r"listing: 50 / 100 files \(50%\)")
+
+    def test_bytes_and_an_upper_bound_eta(self):
+        text = self.run_progress(desc="uploading", total=4_000_000_000, eta_bound=True)
+        self.assertIn("uploading: 2.00 GB / 4.00 GB (50%)", text)
+        self.assertIn("ETA <= ", text)
+
+    def test_no_line_before_the_interval(self):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()):
+            progress = publish_hf.Progress("hashing", 10, interval=3600)
+            progress.update_to(5)
+        self.assertEqual(out.getvalue(), "")
+
+    def test_upload_summary_feeds_the_progress(self):
+        progress = mock.Mock()
+        summaries = publish_hf.UploadSummaryFilter(progress)
+        record = logging.LogRecord("huggingface_hub._upload_pipeline", logging.INFO, "", 0,
+                                   "Uploading... 1,196/1,196 files checked, 1,030/1,064 uploaded (3.47GB "
+                                   "transferred), 500 committed in 2 commit(s), validating 100%", None, None)
+        self.assertFalse(summaries.filter(record))
+        self.assertEqual(summaries.transferred, 3_470_000_000)
+        progress.update_to.assert_called_once_with(
+            3_470_000_000, "1,196/1,196 files checked, 1,030/1,064 uploaded, 500 committed in 2 commit(s)")
+        other = logging.LogRecord("huggingface_hub", logging.INFO, "", 0, "Upload completed in 5 commits.",
+                                  None, None)
+        self.assertTrue(summaries.filter(other))
+
+
 # ---------------------------------------------------------------------------
 # Hub: upload, remote verification, tag
 # ---------------------------------------------------------------------------
@@ -174,7 +246,10 @@ def remote_entry(path: str, data: bytes, lfs: bool) -> SimpleNamespace:
 
 
 class FakeApi:
-    """The HfApi calls publish_hf makes, against an in-memory repository. It has no delete methods."""
+    """The HfApi calls publish_hf makes (huggingface_hub 1.x), against an in-memory repository.
+
+    It has no delete methods and no way to change a repository's visibility.
+    """
 
     def __init__(self, files: dict[str, bytes] | None = None, private: bool = False,
                  tags: dict[str, str] | None = None, corrupt: str | None = None) -> None:
@@ -182,10 +257,13 @@ class FakeApi:
         self.exists, self.private, self.tags, self.corrupt = files is not None, private, tags or {}, corrupt
         self.commits, self.calls = 1, []
 
-    def create_repo(self, repo_id, repo_type, private, exist_ok):
+    def repo_exists(self, repo_id, repo_type):
+        return self.exists
+
+    def create_repo(self, repo_id, repo_type, private):
+        assert not self.exists
         self.calls.append(("create_repo", private))
-        if not self.exists:
-            self.exists, self.private = True, private
+        self.exists, self.private = True, private
         return f"https://huggingface.co/datasets/{repo_id}"
 
     def repo_info(self, repo_id, repo_type):
@@ -195,14 +273,20 @@ class FakeApi:
         self.calls.append(("list_repo_tree", revision))
         return [remote_entry(p, d, lfs=p.endswith((".wav", ".parquet"))) for p, d in self.files.items()]
 
-    def upload_large_folder(self, repo_id, folder_path, repo_type):
+    def _receive(self, folder_path, allow_patterns):
         self.calls.append(("upload", folder_path))
+        before = dict(self.files)
         for path in Path(folder_path).rglob("*"):
-            if path.is_file() and ".cache" not in path.parts:
-                self.files[path.relative_to(folder_path).as_posix()] = path.read_bytes()
+            rel = path.relative_to(folder_path).as_posix()
+            if path.is_file() and any(fnmatch.fnmatch(rel, p) for p in allow_patterns):
+                self.files[rel] = path.read_bytes()
         if self.corrupt:
             self.files[self.corrupt] = b"corrupted on the way"
-        self.commits += 1
+        if self.files != before:
+            self.commits += 1
+
+    def upload_large_folder(self, repo_id, folder_path, repo_type, allow_patterns):
+        self._receive(folder_path, allow_patterns)
 
     def list_repo_refs(self, repo_id, repo_type):
         return SimpleNamespace(tags=[SimpleNamespace(name=n, target_commit=c) for n, c in self.tags.items()])
@@ -215,11 +299,39 @@ class FakeApi:
         return SimpleNamespace(used_storage=sum(len(d) for d in self.files.values()))
 
 
-class TestPublish(StagingTestCase):
-    def publish(self, api: FakeApi, private: bool = True, tag: str | None = "zenodo-1") -> list[str]:
-        return publish_hf.publish(api, self.plan(), self.staging, "user/mirror", private, tag)
+class FakeApi2(FakeApi):
+    """huggingface_hub 2.x: upload_folder instead of upload_large_folder."""
 
-    def test_upload_verify_and_tag(self):
+    upload_large_folder = property(doc="absent in 2.x")  # hasattr() is False
+
+    def upload_folder(self, **kwargs):
+        self.upload_kwargs = kwargs
+        logging.getLogger("huggingface_hub._upload_pipeline").info(
+            "Uploading... 9/9 files checked, 5/5 uploaded (1.50kB transferred), 9 committed in 1 commit(s)")
+        self._receive(kwargs["folder_path"], kwargs["allow_patterns"])
+
+
+def xet(available: bool = True, disabled: bool = False):
+    """Patch whether hf_xet is installed and whether HF_HUB_DISABLE_XET is set."""
+    find_spec = importlib.util.find_spec
+    from huggingface_hub import constants
+
+    return [mock.patch.object(publish_hf.importlib.util, "find_spec",
+                              lambda name: (find_spec("json") if available else None) if name == "hf_xet"
+                              else find_spec(name)),
+            mock.patch.object(constants, "HF_HUB_DISABLE_XET", disabled)]
+
+
+class TestPublish(StagingTestCase):
+    def publish(self, api: FakeApi, public: bool = False, tag: str | None = "zenodo-1") -> list[str]:
+        plan = self.plan()
+        with mock.patch("builtins.print"):
+            return publish_hf.publish(api, plan, self.staging, "user/mirror", public, tag)
+
+    def assertNothingUploaded(self, api: FakeApi) -> None:
+        self.assertEqual([c for c in api.calls if c[0] in ("create_repo", "upload", "create_tag")], [])
+
+    def test_new_repo_is_private_verified_and_tagged(self):
         api = FakeApi()
         summary = "\n".join(self.publish(api))
         self.assertIn(("create_repo", True), api.calls)
@@ -227,6 +339,27 @@ class TestPublish(StagingTestCase):
         self.assertIn(("list_repo_tree", "commit2"), api.calls)  # verified the commit it tagged
         self.assertIn("all 9 files match", summary)
         self.assertTrue(api.private)
+
+    def test_public_flag_creates_a_public_repo(self):
+        api = FakeApi()
+        self.publish(api, public=True)
+        self.assertIn(("create_repo", False), api.calls)
+        self.assertFalse(api.private)
+
+    def test_existing_public_repo_needs_public_flag(self):
+        api = FakeApi(files={}, private=False)
+        with self.assertRaisesRegex(PublishCheckError, "is public; pass --public"):
+            self.publish(api)
+        self.assertNothingUploaded(api)
+        self.publish(api, public=True)
+        self.assertFalse(api.private)
+
+    def test_existing_private_repo_stays_private(self):
+        api = FakeApi(files={}, private=True)
+        summary = "\n".join(self.publish(api, public=True))
+        self.assertTrue(api.private)
+        self.assertIn("exists (private, unchanged)", summary)
+        self.assertNotIn("create_repo", [c[0] for c in api.calls])
 
     def test_mismatch_is_not_tagged(self):
         for corrupt in ["odaq-collection/README.md", "odaq-collection/2025-aes/item/target.wav",
@@ -241,39 +374,84 @@ class TestPublish(StagingTestCase):
         api = FakeApi(files={"old/notes.txt": b"keep me"}, private=True)
         with self.assertRaisesRegex(PublishCheckError, "deletes nothing"):
             self.publish(api)
-        self.assertNotIn("upload", [c[0] for c in api.calls])
+        self.assertNothingUploaded(api)
         self.assertEqual(api.files["old/notes.txt"], b"keep me")
-
-    def test_public_repo_with_private_flag_is_refused(self):
-        api = FakeApi(files={}, private=False)
-        with self.assertRaisesRegex(PublishCheckError, "is public"):
-            self.publish(api, private=True)
-        self.assertNotIn("upload", [c[0] for c in api.calls])
 
     def test_rerun_resumes_into_a_partial_repo(self):
         partial = {"README.md": (self.staging / "README.md").read_bytes()}
         api = FakeApi(files=partial, private=True)
-        self.publish(api)
+        self.assertIn("1 of 9 files already match", "\n".join(self.publish(api)))
         self.assertEqual(api.tags, {"zenodo-1": "commit2"})
 
-    def test_existing_tag(self):
-        api = FakeApi(tags={"zenodo-1": "commit2"})
-        self.assertIn("already points to commit2", "\n".join(self.publish(api)))
-        api = FakeApi(tags={"zenodo-1": "elsewhere"})
-        with self.assertRaisesRegex(PublishCheckError, "already points to elsewhere"):
+    def test_tag_elsewhere_is_refused_before_upload(self):
+        api = FakeApi(files={}, private=True, tags={"zenodo-1": "elsewhere"})
+        with self.assertRaisesRegex(PublishCheckError, "already points to elsewhere, not to main"):
             self.publish(api)
+        self.assertNothingUploaded(api)
+
+    def test_tag_on_main_with_other_files_is_refused_before_upload(self):
+        api = FakeApi(files={}, private=True, tags={"zenodo-1": "commit1"})
+        with self.assertRaisesRegex(PublishCheckError, "differs from the staging folder in 9 file"):
+            self.publish(api)
+        self.assertNothingUploaded(api)
+
+    def test_rerun_of_a_tagged_upload_changes_nothing(self):
+        api = FakeApi(private=True)
+        self.publish(api)
+        files, tags = dict(api.files), dict(api.tags)
+        self.assertIn("tag zenodo-1 already points to commit2", "\n".join(self.publish(api)))
+        self.assertEqual((api.files, api.tags, api.commits), (files, tags, 2))
 
     def test_no_tag(self):
         api = FakeApi()
         self.publish(api, tag=None)
         self.assertEqual(api.tags, {})
 
-    def test_upload_folder_without_hf_xet_is_refused(self):
-        api = SimpleNamespace(upload_folder=mock.Mock())  # huggingface_hub 2.x: no upload_large_folder
-        with mock.patch.dict(sys.modules, {"hf_xet": None}):
-            with self.assertRaisesRegex(PublishCheckError, "hf_xet"):
-                publish_hf.upload(api, "user/mirror", self.staging)
-        api.upload_folder.assert_not_called()
+    def test_file_added_after_planning_is_not_sent(self):
+        plan = self.plan()
+        (self.staging / "odaq-collection/late.wav").write_bytes(b"late")
+        api = FakeApi()
+        with mock.patch("builtins.print"):
+            publish_hf.publish(api, plan, self.staging, "user/mirror", False, "zenodo-1")
+        self.assertNotIn("odaq-collection/late.wav", api.files)
+        self.assertEqual(api.tags, {"zenodo-1": "commit2"})
+
+    def test_allow_patterns_match_only_their_own_path(self):
+        for path in ["odaq-collection/a[1].wav", "odaq-collection/b*?.wav", "odaq-collection/[!x].wav"]:
+            with self.subTest(path=path):
+                self.assertTrue(fnmatch.fnmatch(path, glob.escape(path)))
+                self.assertFalse(fnmatch.fnmatch("odaq-collection/a1.wav", glob.escape(path)))
+
+    def test_upload_folder_call_on_huggingface_hub_2(self):
+        api = FakeApi2()
+        patches = xet()
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        summary = "\n".join(self.publish(api))
+        kwargs = api.upload_kwargs
+        self.assertEqual(kwargs["repo_type"], "dataset")
+        self.assertEqual(kwargs["repo_id"], "user/mirror")
+        self.assertNotIn("delete_patterns", kwargs)
+        self.assertEqual(sorted(kwargs["allow_patterns"]), sorted(glob.escape(f.path) for f in self.plan()))
+        self.assertIn("sent 1,500 bytes for", summary)
+        self.assertEqual(api.tags, {"zenodo-1": "commit2"})
+
+    def test_missing_or_disabled_hf_xet_is_refused_before_the_hub(self):
+        for available, disabled, message in [(False, False, "hf_xet is not installed"),
+                                             (True, True, "HF_HUB_DISABLE_XET is set")]:
+            with self.subTest(message=message):
+                api = mock.Mock(spec=["upload_folder", "repo_exists", "create_repo", "repo_info"])
+                patches = xet(available, disabled)
+                for patch in patches:
+                    patch.start()
+                try:
+                    with self.assertRaisesRegex(PublishCheckError, message):
+                        self.publish(api)
+                finally:
+                    for patch in patches:
+                        patch.stop()
+                self.assertEqual(api.mock_calls, [])
 
 
 class TestCompareRemote(StagingTestCase):
@@ -287,10 +465,11 @@ class TestCompareRemote(StagingTestCase):
         remote[card.path] = remote_entry(card.path, b"other card text", lfs=False)
         remote["extra.bin"] = remote_entry("extra.bin", b"x", lfs=True)
         del remote["odaq-collection/README.md"]
-        problems = "\n".join(publish_hf.compare_remote(plan, remote))
-        self.assertIn("README.md: Hub size", problems)
-        self.assertIn("extra.bin: on the Hub but not in the staging folder", problems)
-        self.assertIn("odaq-collection/README.md: missing on the Hub", problems)
+        problems = {p.path: p for p in publish_hf.compare_remote(plan, remote)}
+        self.assertEqual({p: problems[p].kind for p in problems},
+                         {"README.md": "different", "extra.bin": "extra", "odaq-collection/README.md": "missing"})
+        self.assertIn("README.md: Hub size", problems["README.md"].message)
+        self.assertIn("on the Hub but not in the staging folder", problems["extra.bin"].message)
 
 
 # ---------------------------------------------------------------------------
@@ -299,8 +478,10 @@ class TestCompareRemote(StagingTestCase):
 
 class TestMain(StagingTestCase):
     def run_main(self, *args: str, api=None) -> int:
-        with mock.patch("builtins.print"):
-            return publish_hf.main(["--staging", str(self.staging), *args], api=api)
+        with mock.patch("builtins.print") as printed:
+            code = publish_hf.main(["--staging", str(self.staging), *args], api=api)
+        self.printed = "\n".join(" ".join(str(a) for a in c.args) for c in printed.call_args_list)
+        return code
 
     def test_repo_id_is_required(self):
         with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
@@ -314,9 +495,8 @@ class TestMain(StagingTestCase):
     def test_refusal_exits_1_before_any_request(self):
         (self.staging / "notes.txt").write_text("x")
         api = mock.Mock()
-        with mock.patch("sys.stderr"):
-            self.assertEqual(self.run_main("--repo-id", "user/mirror", "--manifest", str(self.manifest),
-                                           "--upload", api=api), 1)
+        self.assertEqual(self.run_main("--repo-id", "user/mirror", "--manifest", str(self.manifest),
+                                       "--upload", api=api), 1)
         self.assertEqual(api.mock_calls, [])
 
     def test_upload_requires_a_manifest(self):
@@ -329,12 +509,26 @@ class TestMain(StagingTestCase):
         plan.assert_not_called()
         self.assertEqual(api.mock_calls, [])
 
+    def test_upload_refuses_an_older_manifest_before_hashing(self):
+        files_table(TREE).assign(subset="", crc32="0").to_csv(self.manifest, index=False)
+        api = mock.Mock()
+        with mock.patch.object(publish_hf, "plan_upload") as plan:
+            self.assertEqual(self.run_main("--repo-id", "user/mirror", "--manifest", str(self.manifest),
+                                           "--upload", api=api), 1)
+        plan.assert_not_called()
+        self.assertEqual(api.mock_calls, [])
+
+    def test_dry_run_notes_an_older_manifest(self):
+        files_table(TREE).assign(subset="", crc32="0").to_csv(self.manifest, index=False)
+        self.assertEqual(self.run_main("--repo-id", "user/mirror", "--manifest", str(self.manifest)), 0)
+        self.assertIn("NOTE: --upload would refuse this manifest", self.printed)
+
     def test_upload(self):
         api = FakeApi()
         self.assertEqual(self.run_main("--repo-id", "user/mirror", "--manifest", str(self.manifest),
-                                       "--upload", "--private",
-                                       "--tag", "zenodo-1", api=api), 0)
+                                       "--upload", "--tag", "zenodo-1", api=api), 0)
         self.assertEqual(api.tags, {"zenodo-1": "commit2"})
+        self.assertTrue(api.private)
 
 
 # ---------------------------------------------------------------------------
@@ -347,9 +541,12 @@ class TestClearStagingAfterUpload(StagingTestCase):
         shutil.rmtree(self.staging / "odaq-collection")  # not links: clear_staging would refuse them
 
     def test_upload_metadata_is_removed(self):
-        (self.staging / ".cache/huggingface/upload").mkdir(parents=True)
-        export_hf.clear_staging(self.staging, self.root / "collection")
-        self.assertFalse(self.staging.exists())
+        for cache in [".cache/huggingface/upload", ".cache"]:
+            with self.subTest(cache=cache):
+                self.staging.mkdir(exist_ok=True)
+                (self.staging / cache).mkdir(parents=True)
+                export_hf.clear_staging(self.staging, self.root / "collection")
+                self.assertFalse(self.staging.exists())
 
     def test_other_cache_content_is_kept(self):
         (self.staging / ".cache/other").mkdir(parents=True)

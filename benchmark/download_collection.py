@@ -713,22 +713,30 @@ def check_collection(root: Path, archive: Archive, registry: dict | None = None)
 
 
 def write_manifest(root: Path, out: Path, archive: Archive, zip_path: Path | None = None) -> None:
-    """Write a CSV with path, subset, size, CRC-32 and SHA-256 of every unpacked file.
+    """Write a CSV with path, subset, size, CRC-32, SHA-256 and zip_md5 of every unpacked file.
 
     Paths are the zip entry names (starting with `archive.top_dir/`). When the zip is
-    available, every CRC-32 is compared with the one recorded in the zip.
+    available, its MD5 must be the publisher's, it must list exactly the unpacked files,
+    and every CRC-32 is compared with the one recorded in it; zip_md5 then holds that MD5
+    on every row, as the record of the check. Without the zip, zip_md5 is empty.
 
     Args:
         root: Unpacked collection folder.
         out: CSV file to write.
-        archive: Gives the top-level folder name.
+        archive: Gives the top-level folder name and the publisher's MD5.
         zip_path: Optional zip whose recorded CRC-32 values are compared.
 
     Raises:
-        CollectionError: A file's CRC-32 differs from the zip's.
+        CollectionError: The zip's MD5 or file list differs, or a file's CRC-32 differs from the zip's.
     """
-    zip_crcs = {}
+    zip_crcs, zip_md5 = {}, ""
     if zip_path is not None and zip_path.exists():
+        zip_md5 = _md5(zip_path)
+        if zip_md5 != archive.md5:
+            # A manifest must not claim a check against a zip that isn't the published one.
+            raise CollectionError(f"cannot write the manifest: MD5 of {zip_path} is {zip_md5}, expected "
+                                  f"{archive.md5}; remove or replace the zip beside the folder (it is not "
+                                  f"Zenodo's), or let download_collection.py fetch it (--force)")
         with zipfile.ZipFile(zip_path) as zf:
             zip_crcs = {i.filename: i.CRC for i in zf.infolist() if not i.is_dir()}
     rows = []
@@ -743,11 +751,13 @@ def write_manifest(root: Path, out: Path, archive: Archive, zip_path: Path | Non
         if name in zip_crcs and zip_crcs[name] != crc:
             raise CollectionError(f"CRC-32 of {path} differs from the zip")
         subset = rel.split("/", 1)[0] if "/" in rel else ""
-        rows.append((name, subset, path.stat().st_size, f"{crc:08x}", sha.hexdigest()))
+        rows.append((name, subset, path.stat().st_size, f"{crc:08x}", sha.hexdigest(), zip_md5))
+    if zip_md5 and set(zip_crcs) != {row[0] for row in rows}:
+        raise CollectionError(f"{root} and {zip_path} hold different files")
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["path", "subset", "size", "crc32", "sha256"])
+        writer.writerow(["path", "subset", "size", "crc32", "sha256", "zip_md5"])
         writer.writerows(rows)
     print(f"Wrote manifest of {len(rows)} files to {out}")
 
@@ -783,7 +793,8 @@ def main(argv: list[str] | None = None, archive: Archive = ODAQ_COLLECTION) -> i
                              "matching channel counts, and note sample rate and length "
                              "differences (needs pandas and soundfile)")
     parser.add_argument("--manifest", type=Path, default=None,
-                        help="write a CSV of path, subset, size, CRC-32 and SHA-256 per file")
+                        help="write a CSV of path, subset, size, CRC-32, SHA-256 and zip_md5 per file "
+                             "(zip_md5 records that the CRC-32s were checked against the MD5-verified zip)")
     args = parser.parse_args(argv)
     root = args.root
     zip_path = args.zip or root.parent / f"{archive.top_dir}.zip"

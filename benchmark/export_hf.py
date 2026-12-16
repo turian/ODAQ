@@ -1199,7 +1199,7 @@ def clear_staging(folder: Path, collection: Path, check_only: bool = False) -> N
     cache = folder / UPLOAD_CACHE
     _check(not (cache.exists() or cache.is_symlink())
            or (cache.is_dir() and not cache.is_symlink()
-               and [p.name for p in cache.iterdir()] == ["huggingface"]),
+               and {p.name for p in cache.iterdir()} <= {"huggingface"}),
            f"{cache} holds more than huggingface_hub's upload metadata; move it away")
     if check_only:
         return
