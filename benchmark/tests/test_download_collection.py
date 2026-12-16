@@ -10,6 +10,7 @@ size and MD5, so no test touches the network or needs the real collection.
 """
 
 import email.utils
+import errno
 import hashlib
 import io
 import os
@@ -18,6 +19,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from dataclasses import replace
@@ -444,6 +446,47 @@ class OfflineTests(_Case):
         with mock.patch.object(zipfile.ZipFile, "extractall", probe):
             self.assertEqual(self.run_main(), 0)
         self.assertEqual(seen, [False])
+
+    def test_file_system_without_flock_still_unpacks(self):
+        self.assertEqual(self.run_main(), 0)
+        leftover = self.dir / ".odaq-collection-unpack-old"
+        leftover.mkdir()
+        unsupported = OSError(errno.ENOTSUP, "Operation not supported")
+        with mock.patch.object(dc.fcntl, "flock", side_effect=unsupported):
+            self.assertEqual(self.run_main("--force"), 0, self.stderr)
+            self.assertEqual(self.run_main(), 0, self.stderr)
+        self.assertTrue(leftover.is_dir())  # no lock, so recovery leaves it alone
+        self.assertEqual(self.zip.read_bytes(), ZIP)
+
+    def test_read_only_parent_with_leftover_still_verifies(self):
+        self.assertEqual(self.run_main(), 0)
+        (self.dir / ".odaq-collection-unpack.lock").unlink()
+        leftover = self.dir / ".odaq-collection-unpack-old"
+        leftover.mkdir()
+        self.dir.chmod(0o555)
+        self.addCleanup(self.dir.chmod, 0o755)
+        with mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(dc.main(["--root", str(self.root)], self.archive), 0)
+        self.assertIn("file locks are not available", out.getvalue())
+        self.assertTrue(leftover.is_dir())
+
+    def test_unpack_waits_for_another_run(self):
+        self.assertEqual(self.run_main(), 0)
+        results = []
+        with mock.patch("sys.stdout", io.StringIO()) as out, mock.patch("sys.stderr", io.StringIO()):
+            with dc._unpack_lock(self.root):
+                worker = threading.Thread(target=lambda: results.append(
+                    dc.main(["--root", str(self.root), "--force"], self.archive)))
+                worker.start()
+                deadline = time.monotonic() + 10
+                while "Waiting for another run" not in out.getvalue() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIn("Waiting for another run", out.getvalue())
+                self.assertEqual(results, [])  # still blocked while the lock is held
+            worker.join(10)
+        self.assertEqual(results, [0])
+        self.assertIn(f"Verified {self.root}:", out.getvalue())
+        self.assertNotIn("Verified " + str(self.dir / ".odaq"), out.getvalue())
 
     def test_leftover_that_cannot_be_removed_is_reported(self):
         self.assertEqual(self.run_main(), 0)

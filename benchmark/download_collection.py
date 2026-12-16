@@ -386,21 +386,41 @@ def _unpack_lock(root: Path, wait: bool = True) -> Iterator[bool | None]:
 
     Yields:
         True while the lock is held, False if `wait` is False and another run holds
-        it, None where file locks are not available (no fcntl).
+        it, None where file locks are not available: no fcntl, a lock file that
+        cannot be created (read-only folder), or a file system without flock
+        support (some NFS, Lustre or sshfs mounts).
     """
     if fcntl is None:
         yield None
         return
-    with open(root.parent / f".{root.name}-unpack.lock", "a") as lock:
+    try:
+        lock = open(root.parent / f".{root.name}-unpack.lock", "a")
+    except OSError:
+        yield None
+        return
+    with lock:
+        held: bool | None = True
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except BlockingIOError:
-            yield False
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                held = False
+                if wait:
+                    print("Waiting for another run to finish unpacking...")
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    held = True
+        except OSError:  # BlockingIOError is handled above; this is "not supported"
+            held = None
+        if not held:
+            yield held
             return
         try:
             yield True
         finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            except OSError:
+                pass  # closing the file releases the lock anyway
 
 
 def recover_interrupted(root: Path) -> None:
@@ -422,7 +442,7 @@ def recover_interrupted(root: Path) -> None:
     with _unpack_lock(root, wait=False) as held:
         if not held:
             why = ("another run is unpacking" if held is False
-                   else "file locks are not available on this system")
+                   else "file locks are not available here")
             print(f"  Leaving {root.parent / pattern} alone: {why}")
             return
         for tmp in sorted(root.parent.glob(pattern)):
@@ -469,7 +489,8 @@ def extract(zip_path: Path, root: Path, archive: Archive) -> None:
             print(f"Unpacking to {tmp}...")
             zf.extractall(tmp)
             try:
-                verify_folder(tmp / archive.top_dir, archive, zip_path)
+                count, total = verify_folder(tmp / archive.top_dir, archive, zip_path,
+                                             report=False)
             except CollectionError as error:
                 raise CollectionError(f"The unpacked tree is incomplete; {root} was left "
                                       f"unchanged.\n{error}") from error
@@ -484,7 +505,7 @@ def extract(zip_path: Path, root: Path, archive: Archive) -> None:
                 raise
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
-    print(f"Unpacked {root}")
+    print(f"Unpacked {root}\nVerified {root}: {count:,} files, {total:,} bytes")
 
 
 def _zip_entries(zip_path: Path, archive: Archive) -> dict[str, int] | None:
@@ -510,7 +531,8 @@ def _zip_entries(zip_path: Path, archive: Archive) -> dict[str, int] | None:
     return entries
 
 
-def verify_folder(root: Path, archive: Archive, zip_path: Path | None = None) -> None:
+def verify_folder(root: Path, archive: Archive, zip_path: Path | None = None,
+                  report: bool = True) -> tuple[int, int]:
     """Check an unpacked folder's file count and total size, and each file's size against the zip.
 
     Args:
@@ -518,6 +540,10 @@ def verify_folder(root: Path, archive: Archive, zip_path: Path | None = None) ->
         archive: Pinned file count and total size.
         zip_path: Optional zip to compare every file's size with; ignored if it is
             not the published zip.
+        report: Print a "Verified" line.
+
+    Returns:
+        The number of files and their total size in bytes.
 
     Raises:
         CollectionError: Files are missing, extra or have a different size.
@@ -543,7 +569,9 @@ def verify_folder(root: Path, archive: Archive, zip_path: Path | None = None) ->
         raise CollectionError(f"{root} does not match the published collection:\n  "
                               + "\n  ".join(problems[:20])
                               + "\nRemove it, or pass --force to download and unpack it again.")
-    print(f"Verified {root}: {count:,} files, {total:,} bytes")
+    if report:
+        print(f"Verified {root}: {count:,} files, {total:,} bytes")
+    return count, total
 
 
 # ---------------------------------------------------------------------------
