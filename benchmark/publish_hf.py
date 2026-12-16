@@ -40,6 +40,7 @@ Usage:
 import argparse
 import glob
 import hashlib
+import importlib.metadata
 import importlib.util
 import logging
 import os
@@ -203,13 +204,14 @@ class UploadSummaryFilter(logging.Filter):
         super().__init__()
         self.progress = progress
         self.transferred = None  # bytes sent after deduplication, as last reported
+        self.reported_at = None  # time.monotonic() of that report
 
     def filter(self, record: logging.LogRecord) -> bool:
         match = UPLOAD_SUMMARY.search(record.getMessage())
         if match is None:
             return True
         checked, total, uploaded, to_upload, amount, unit, committed, commits = match.groups()
-        self.transferred = int(float(amount) * BYTE_UNITS[unit])
+        self.transferred, self.reported_at = int(float(amount) * BYTE_UNITS[unit]), time.monotonic()
         self.progress.update_to(self.transferred, f"{checked}/{total} files checked, {uploaded}/{to_upload} "
                                                   f"uploaded, {committed} committed in {commits} commit(s)")
         return False
@@ -315,8 +317,11 @@ def check_manifest_marker(manifest: Path) -> list[str]:
     """
     import pandas as pd
 
-    rerun = (f"re-run `python download_collection.py --root /path/to/odaq-collection --manifest {manifest.name}` "
-             f"with Zenodo's zip beside the collection folder")
+    command = (f"`python download_collection.py --root /path/to/odaq-collection --manifest {manifest.name}` "
+               f"with Zenodo's zip beside the collection folder")
+    if not manifest.is_file():
+        raise PublishCheckError(f"manifest {manifest} not found; write it with {command}")
+    rerun = f"re-run {command}"
     table = pd.read_csv(manifest, dtype=str, keep_default_na=False)
     if MANIFEST_ZIP_MD5 not in table.columns:
         return [f"{manifest} has no {MANIFEST_ZIP_MD5} column: it was written by an older "
@@ -390,6 +395,8 @@ def plan_upload(staging: Path, manifest: Path | None = None) -> list[StagedFile]
     paths = list_staged(staging)
     problems = [OLD_ZIP_REFUSAL if p == OLD_ZIP_NAME else f"{p}: unexpected file (not written by export_hf.py)"
                 for p in paths if classify(p) is None]
+    # huggingface_hub 2.x reads "\\" in an upload pattern as a folder separator.
+    problems += [f"{p}: a backslash in a path is not supported on the Hub" for p in paths if "\\" in p]
     if CARD_NAME not in paths:
         problems.append(f"{CARD_NAME}: missing")
     problems += check_shards(paths)
@@ -510,11 +517,14 @@ def check_upload_backend(api: Any) -> None:
     if constants.HF_HUB_DISABLE_XET:
         raise PublishCheckError("HF_HUB_DISABLE_XET is set, so huggingface_hub would send every file in one "
                                 "commit; unset it for a split, resumable upload")
-    if importlib.util.find_spec("hf_xet") is None:
-        raise PublishCheckError("hf_xet is not installed; `pip install hf_xet` for a split, resumable upload")
+    try:
+        importlib.metadata.version("hf_xet")  # how huggingface_hub decides that hf_xet is available
+    except importlib.metadata.PackageNotFoundError:
+        raise PublishCheckError("hf_xet is not installed; `pip install hf_xet` for a split, "
+                                "resumable upload") from None
 
 
-def upload(api: Any, repo_id: str, staging: Path, plan: list[StagedFile]) -> int | None:
+def upload(api: Any, repo_id: str, staging: Path, plan: list[StagedFile]) -> str:
     """Upload the planned files in several resumable commits, deleting nothing.
 
     Only the planned paths are sent (allow_patterns), so a file added to the staging folder
@@ -528,13 +538,15 @@ def upload(api: Any, repo_id: str, staging: Path, plan: list[StagedFile]) -> int
         plan: Output of plan_upload for staging.
 
     Returns:
-        Bytes sent after deduplication, as huggingface_hub last reported them, or None.
+        What huggingface_hub reported about the bytes it sent after deduplication. It reports
+        every 30 s and not at the end, so the number is a lower bound, and unknown for a short
+        upload or on 1.x.
     """
     allow_patterns = [glob.escape(f.path) for f in plan]
     if hasattr(api, "upload_large_folder"):
         api.upload_large_folder(repo_id=repo_id, folder_path=staging, repo_type=REPO_TYPE,
                                 allow_patterns=allow_patterns)
-        return None
+        return "bytes sent: unknown (huggingface_hub 1.x reports its own progress)"
     from huggingface_hub.utils import are_progress_bars_disabled, disable_progress_bars, enable_progress_bars
     from huggingface_hub.utils import logging as hf_logging
 
@@ -564,7 +576,31 @@ def upload(api: Any, repo_id: str, staging: Path, plan: list[StagedFile]) -> int
         for handler in added:
             library.removeHandler(handler)
         progress.close()
-    return summaries.transferred
+    logical = sum(f.size for f in plan)
+    if summaries.transferred is None:
+        return "bytes sent: unknown (huggingface_hub reports every 30 s and sent no report)"
+    return (f"sent at least {summaries.transferred:,} bytes for {logical:,} logical "
+            f"({100 * summaries.transferred / logical:.0f}%; huggingface_hub's last report, "
+            f"{time.monotonic() - summaries.reported_at:.0f} s before the end)")
+
+
+def tagged_commit(api: Any, repo_id: str, tag: str) -> str | None:
+    """Return the commit a tag points to, or None if the tag does not exist.
+
+    list_repo_refs gives an annotated tag's own object id, not its commit, so the commit is
+    read with repo_info at the tag.
+
+    Args:
+        api: An huggingface_hub HfApi.
+        repo_id: Repository id.
+        tag: Tag name.
+
+    Returns:
+        The commit SHA, or None.
+    """
+    if tag not in {ref.name for ref in api.list_repo_refs(repo_id, repo_type=REPO_TYPE).tags}:
+        return None
+    return api.repo_info(repo_id, repo_type=REPO_TYPE, revision=tag).sha
 
 
 def check_tag(api: Any, repo_id: str, tag: str, head: str, problems: list[RemoteProblem]) -> None:
@@ -583,11 +619,11 @@ def check_tag(api: Any, repo_id: str, tag: str, head: str, problems: list[Remote
     Raises:
         PublishCheckError: The tag exists and would not end up on the verified upload.
     """
-    existing = {ref.name: ref.target_commit for ref in api.list_repo_refs(repo_id, repo_type=REPO_TYPE).tags}
-    if tag not in existing:
+    existing = tagged_commit(api, repo_id, tag)
+    if existing is None:
         return
-    if existing[tag] != head:
-        raise PublishCheckError(f"tag {tag} already points to {existing[tag]}, not to main ({head}); "
+    if existing != head:
+        raise PublishCheckError(f"tag {tag} already points to {existing}, not to main ({head}); "
                                 f"choose another tag")
     if problems:
         raise PublishCheckError(f"tag {tag} already points to main ({head}), which differs from the staging "
@@ -609,10 +645,10 @@ def tag_commit(api: Any, repo_id: str, tag: str, commit: str) -> str:
     Raises:
         PublishCheckError: The tag exists and points to another commit.
     """
-    existing = {ref.name: ref.target_commit for ref in api.list_repo_refs(repo_id, repo_type=REPO_TYPE).tags}
-    if tag in existing:
-        if existing[tag] != commit:
-            raise PublishCheckError(f"tag {tag} already points to {existing[tag]}, not {commit}; "
+    existing = tagged_commit(api, repo_id, tag)
+    if existing is not None:
+        if existing != commit:
+            raise PublishCheckError(f"tag {tag} already points to {existing}, not {commit}; "
                                     f"choose another tag")
         return f"tag {tag} already points to {commit}"
     api.create_tag(repo_id, tag=tag, revision=commit, repo_type=REPO_TYPE,
@@ -624,7 +660,8 @@ def publish(api: Any, plan: list[StagedFile], staging: Path, repo_id: str, publi
             tag: str | None) -> list[str]:
     """Create the repository if missing, upload, verify the remote and tag it.
 
-    Every check that can refuse runs before anything is written to the Hub.
+    Every check that can refuse runs before anything is written to the Hub. When main
+    already holds exactly the planned files, nothing is uploaded; main is only tagged.
 
     Args:
         api: An huggingface_hub HfApi.
@@ -645,33 +682,39 @@ def publish(api: Any, plan: list[StagedFile], staging: Path, repo_id: str, publi
     """
     check_upload_backend(api)
     expected = len(plan) + len(HUB_FILES)
+    unchanged = False
     if api.repo_exists(repo_id, repo_type=REPO_TYPE):
         info = api.repo_info(repo_id, repo_type=REPO_TYPE)
         if not info.private and not public:
             raise PublishCheckError(f"{repo_id} is public; pass --public to upload to a public repository "
                                     f"(this script never changes a repository's visibility)")
-        before = compare_remote(plan, list_remote(api, repo_id, info.sha, expected))
-        _fail([p.message for p in before if p.kind == "extra"],
-              f"{repo_id} holds files outside the staging folder; this script deletes nothing")
-        if tag:
-            check_tag(api, repo_id, tag, info.sha, before)
+        if info.sha is None:  # no commit yet: nothing to compare and no tags
+            before = compare_remote(plan, {})
+        else:
+            before = compare_remote(plan, list_remote(api, repo_id, info.sha, expected))
+            _fail([p.message for p in before if p.kind == "extra"],
+                  f"{repo_id} holds files outside the staging folder; this script deletes nothing")
+            if tag:
+                check_tag(api, repo_id, tag, info.sha, before)
+            unchanged = not before
         summary = [f"repository {repo_id} exists ({'private' if info.private else 'public'}, unchanged); "
                    f"{len(plan) - len(before)} of {len(plan)} files already match"]
     else:
         url = api.create_repo(repo_id, repo_type=REPO_TYPE, private=not public)
         summary = [f"created {url} ({'public' if public else 'private'})"]
 
-    start = time.monotonic()
-    sent = upload(api, repo_id, staging, plan)
-    commit = api.repo_info(repo_id, repo_type=REPO_TYPE).sha
     logical = sum(f.size for f in plan)
-    summary.append(f"uploaded in {time.monotonic() - start:.0f} s; main is at {commit}"
-                   + (f"; sent {sent:,} bytes for {logical:,} logical ({100 * sent / logical:.0f}%)"
-                      if sent is not None else ""))
-
-    print("\nVerifying the Hub against the staging folder...")
-    _fail([p.message for p in compare_remote(plan, list_remote(api, repo_id, commit, expected))],
-          f"{repo_id}@{commit} differs from the staging folder; not tagged")
+    if unchanged:  # main already holds exactly the planned files, as just compared
+        commit = info.sha
+        summary.append(f"main ({commit}) already matches the staging folder; nothing uploaded")
+    else:
+        start = time.monotonic()
+        sent = upload(api, repo_id, staging, plan)
+        commit = api.repo_info(repo_id, repo_type=REPO_TYPE).sha
+        summary.append(f"uploaded in {time.monotonic() - start:.0f} s; main is at {commit}; {sent}")
+        print("\nVerifying the Hub against the staging folder...")
+        _fail([p.message for p in compare_remote(plan, list_remote(api, repo_id, commit, expected))],
+              f"{repo_id}@{commit} differs from the staging folder; not tagged")
     summary.append(f"{repo_id}@{commit}: all {len(plan)} files match path, size and checksum "
                    f"({logical:,} bytes)")
     if tag:
@@ -746,8 +789,14 @@ def main(argv: list[str] | None = None, api: Any = None) -> int:
             from huggingface_hub import HfApi
 
             api = HfApi()
+        from huggingface_hub.errors import HfHubHTTPError
+
         print(f"\nUploading to {args.repo_id}...")
-        summary = publish(api, plan, staging, args.repo_id, args.public, args.tag)
+        try:
+            summary = publish(api, plan, staging, args.repo_id, args.public, args.tag)
+        except HfHubHTTPError as error:
+            raise PublishCheckError(f"a Hub request failed: {error}\nCheck that the token can see and write "
+                                    f"{args.repo_id}. Nothing on the Hub was deleted; run again to resume") from None
     except PublishCheckError as error:
         sys.stdout.flush()
         print(f"\nCHECK FAILED: {error}", file=sys.stderr)
