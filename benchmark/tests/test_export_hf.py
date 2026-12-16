@@ -279,6 +279,41 @@ class TestCheckCounts(unittest.TestCase):
             self.check(self.pairs, ratings, 6)
 
 
+class TestAudioHeaders(unittest.TestCase):
+    def test_files_and_pair_rates(self):
+        import numpy as np
+        import soundfile as sf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "odaq-collection"
+            (root / "sub" / "item").mkdir(parents=True)
+            sf.write(root / "sub" / "item" / "reference.wav", np.zeros((480, 2)), 48000, subtype="PCM_24")
+            sf.write(root / "sub" / "item" / "low.wav", np.zeros((35, 2)), 3500, subtype="PCM_16")
+            sf.write(root / "sub" / "item" / "float.wav", np.zeros((470, 2)), 48000, format="WAVEX",
+                     subtype="FLOAT")
+            (root / "subset_references.csv").write_text("subset;summary\n")
+            files = export_hf.build_files_table(root)
+            wav = files.set_index("path").loc["odaq-collection/sub/item/low.wav"]
+            self.assertEqual((wav["sample_rate"], wav["channels"], wav["frames"], wav["encoding"]),
+                             (3500, 2, 35, "WAV/PCM_16"))
+            self.assertEqual(files.set_index("path").loc["odaq-collection/sub/item/float.wav", "encoding"],
+                             "WAVEX/FLOAT")
+            self.assertTrue(pd.isna(files.set_index("path").loc["odaq-collection/subset_references.csv",
+                                                               "sample_rate"]))
+            pairs = pd.DataFrame({"reference_file_name": ["odaq-collection/sub/item/reference.wav"] * 2,
+                                  "target_file_name": ["odaq-collection/sub/item/low.wav",
+                                                       "odaq-collection/sub/item/float.wav"]})
+            rates = export_hf.attach_sample_rates(pairs, files)
+            self.assertEqual(list(rates["reference_sample_rate"]), [48000, 48000])
+            self.assertEqual(list(rates["target_sample_rate"]), [3500, 48000])
+
+    def test_unreadable_wav_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "broken.wav").write_bytes(b"not a wav")
+            with self.assertRaisesRegex(ExportCheckError, "unreadable WAV header"):
+                export_hf.build_files_table(Path(tmp))
+
+
 class TestOtherChecks(unittest.TestCase):
     def test_missing_audio_file_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -415,7 +450,8 @@ class TestWritePairs(unittest.TestCase):
                 "pair_id": f"odaq-collection/sub/exp/item{i}/tgt.wav", "subset": "sub",
                 "benchmark_subset": None, "experiment": "exp", "item": f"item{i}", "condition": "Q1",
                 "process": None, "method_group": "m", "is_anchor": False, "in_benchmark": True,
-                "sample_rate": 48000, "num_ratings": 3, "mean_score": 50.5,
+                "reference_sample_rate": 48000, "target_sample_rate": 3500,
+                "num_ratings": 3, "mean_score": 50.5,
             })
         self.pairs = pd.DataFrame(rows)[export_hf.PAIRS_COLUMNS]
         self.files = pd.DataFrame(files)

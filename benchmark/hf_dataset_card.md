@@ -71,8 +71,8 @@ configuration has a single `test` split; the subsets are columns.
   holding the original WAV files byte for byte, with `path` set to the file's path in this
   repository; `reference_file_name` and `target_file_name` hold the same paths as text.
   `mean_score` is the benchmark's pooled per-pair mean over all listeners (hidden references
-  excluded), `num_ratings` its number of ratings, `sample_rate` comes from the WAV header, and
-  `pair_id` is the target's path. `benchmark_subset` is the benchmark's subset name, e.g.
+  excluded), `num_ratings` its number of ratings, `reference_sample_rate` and
+  `target_sample_rate` come from the WAV headers, and `pair_id` is the target's path. `benchmark_subset` is the benchmark's subset name, e.g.
   `2024-icassp + 2024-aes`. The reference audio is embedded once per pair, so it repeats.
 - **`ratings`**: one row per row of each `*_results.csv` (`source_csv`, `source_row`), hidden
   references included (their `pair_id` is empty). Where a session XML exists, each rating is joined
@@ -81,7 +81,8 @@ configuration has a single `test` split; the subsets are columns.
   original `eval_mushra.csv`.
 - **`sessions`**: `subset`, `session_file`, the XML root element (`MUSHRA` or `MUSHRA_Strict`), then
   every attribute of `<info>` and `<surveyResults>` as its own column, as text.
-- **`files`**: the manifest of `odaq-collection/`.
+- **`files`**: the manifest of `odaq-collection/`; for every WAV also `sample_rate`, `channels`,
+  `frames` and `encoding` from its header.
 
 All paths in the tables are relative to the root of this repository.
 
@@ -223,12 +224,23 @@ times, survey answers such as age, and free-text comments.
 
 ## Gotchas
 
-- **Audio formats vary.** The files are kept as published, in four encodings: 16-bit PCM,
-  24-bit PCM, 24-bit `WAVE_FORMAT_EXTENSIBLE` (`2025-aes`) and 32-bit float (`2024-icassp`
-  training and DE raw outputs). `pairs` has a `sample_rate` column read from each file's
-  header. The `current format` column of the license CSVs does not describe the shipped files;
-  read the file headers. For the exact samples, read the original bytes
-  (`Audio(decode=False)`, see Quickstart).
+- **Audio formats, rates and lengths vary; the files are kept as published.** The encodings are
+  16-bit PCM, 24-bit PCM, 24-bit `WAVE_FORMAT_EXTENSIBLE` (`WAVEX`, mostly `2025-aes`) and
+  32-bit float (`2024-icassp`); all files are stereo, and all are 48 kHz except the anchors
+  below and 11 unprocessed `2024-icassp` sources at 44.1 kHz (counts in the table below).
+  `pairs` has `reference_sample_rate` and `target_sample_rate`, read from the headers, and they
+  can differ:
+  - The `2025-lanzendorfer` anchors are published at low sample rates: `low.wav` (condition
+    `anchor35`) at 3,500 Hz and `mid.wav` (`anchor70`) at 7,000 Hz, with the same duration as
+    the 48 kHz reference to within one frame.
+  - Four `proposed-addition` DE targets (`qPSM.wav` in `DE_DLG02_p2`, `DE_DLG05_p2`,
+    `DE_DLG08_p2` and `DE_DLG09_p2`) are a few milliseconds (177 to 507 frames at 48 kHz)
+    shorter than their reference.
+
+  The benchmark's metrics (`benchmark/metrics.py`) resample or trim per metric; this mirror
+  changes nothing. The `current format` column of the license CSVs does not describe the shipped
+  files; read the file headers (or the `files` table). For the exact samples, read the original
+  bytes (`Audio(decode=False)`, see Quickstart).
 - **Decoding needs torchcodec.** `datasets` decodes the audio columns with `torchcodec`, which
   needs FFmpeg: `pip install datasets torchcodec`. Without it, load with `Audio(decode=False)`
   or read the Parquet files with pandas, polars or DuckDB.
@@ -253,6 +265,10 @@ times, survey answers such as age, and free-text comments.
   has no header; the `2024-icassp` and `2025-aes` CSVs end with footnote rows.
 - **Viewer:** the Hub viewer may show only part of the large `pairs` configuration;
   `datasets` loads all of it.
+
+WAV files in `odaq-collection/` by encoding and sample rate, from their headers:
+
+{{audio_formats}}
 
 ## Citation
 
