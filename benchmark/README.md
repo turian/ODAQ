@@ -177,8 +177,15 @@ Pairs come from `LOADER_REGISTRY` unchanged and ratings straight from the result
 The script checks that every rating joins its session XML one-to-one with the same score,
 that the table sizes match the Zenodo record, that each pair's `mean_score` equals the
 pooled mean `evaluate.py` uses, and that every embedded WAV matches its file's SHA-256; it
-stops at the first failed check. It writes only the local folder; uploading it is a
-separate step (6). Its tests run with `python -m unittest discover -s tests`.
+stops at the first failed check. The mean check imports `evaluate.py`, so it needs the
+benchmark's requirements; without them the script stops, unless `--allow-evaluate-copy` lets it
+compare with a copy of the pooled mean instead. It writes only the local folder; uploading it
+is a separate step (6). Its tests run with `python -m unittest discover -s tests`.
+
+Writing Parquet needs `pyarrow` (21 or newer adds content-defined chunking; `pip install
+pyarrow`). Hashing about 3.3 GB and writing and re-reading about 4.3 GB of Parquet take a
+few minutes; the script shows progress with an ETA, as a `tqdm` bar in a terminal when `tqdm`
+is installed, and otherwise (or when the output goes to a log) as a plain line every 15 seconds.
 
 ### 6. Publish the Mirror (optional)
 

@@ -6,10 +6,11 @@ Run from the benchmark/ folder:
 """
 
 import hashlib
+import io
 import json
 import os
-import sys
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -313,6 +314,73 @@ class TestAudioHeaders(unittest.TestCase):
             Path(tmp, "broken.wav").write_bytes(b"not a wav")
             with self.assertRaisesRegex(ExportCheckError, "unreadable WAV header"):
                 export_hf.build_files_table(Path(tmp))
+
+
+class TestHardening(unittest.TestCase):
+    def test_durations_report_longer_and_shorter_targets(self):
+        files = pd.DataFrame({"path": ["r.wav", "short.wav", "long.wav", "anchor.wav"],
+                              "sample_rate": [48000, 48000, 48000, 3500],
+                              "frames": [48000, 47520, 48480, 3500]})
+        pairs = pd.DataFrame({"pair_id": ["short", "long", "anchor"],
+                              "reference_file_name": ["r.wav"] * 3,
+                              "target_file_name": ["short.wav", "long.wav", "anchor.wav"],
+                              "reference_sample_rate": [48000] * 3,
+                              "target_sample_rate": [48000, 48000, 3500]})
+        line = export_hf.describe_durations(pairs, files)
+        self.assertIn("more than a frame: 2, target minus reference -10.0 to +10.0 ms", line)
+        self.assertNotIn("anchor", line)
+
+    def test_missing_evaluate_fails_unless_allowed(self):
+        with mock.patch.dict(sys.modules, {"evaluate": None}):
+            with self.assertRaisesRegex(ExportCheckError, "cannot import evaluate.py.*--allow-evaluate-copy"):
+                export_hf.check_pooled_means(pd.DataFrame(), Path("unused"))
+            with mock.patch("builtins.print") as print_:
+                function, source = export_hf.pooled_mean_function(allow_copy=True)
+            self.assertEqual(source, "a copy of evaluate._load_mean_subjective_scores")
+            self.assertIn("WARNING", str(print_.call_args))
+
+    def test_pair_path_missing_from_manifest_is_a_check_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "a.wav").write_bytes(b"RIFF")
+            pairs = pd.DataFrame({"reference_file_name": ["a.wav"], "target_file_name": ["a.wav"]})
+            with self.assertRaisesRegex(ExportCheckError, "not in the manifest"):
+                export_hf.check_audio_paths(pairs, pd.DataFrame({"path": ["other.wav"]}), Path(tmp))
+
+
+class TestProgress(unittest.TestCase):
+    def run_progress(self, tty: bool, tqdm_installed: bool) -> str:
+        out = io.StringIO()
+        modules = {} if tqdm_installed else {"tqdm": None}
+        with mock.patch.object(sys, "stdout", out), mock.patch.dict(sys.modules, modules), \
+                mock.patch.object(export_hf, "_terminal_width", return_value=110 if tty else 0), \
+                mock.patch.object(export_hf, "PROGRESS_SECONDS", 0):
+            with export_hf.Progress("hashing", 2e9) as progress:
+                progress.update(1e9)
+                progress.write("  a message")
+                progress.update(1e9)
+        return out.getvalue()
+
+    def test_plain_lines_when_redirected(self):
+        lines = self.run_progress(tty=False, tqdm_installed=True).splitlines()
+        self.assertRegex(lines[0], r"^  hashing: 1\.00 GB of 2\.00 GB \(50%\), \d+ s, \d+ MB/s, ETA (\d+ s|unknown)$")
+        self.assertEqual(lines[1], "  a message")
+        self.assertRegex(lines[-1], r"^  hashing: 2\.00 GB of 2\.00 GB \(100%\), .*, done$")
+        self.assertNotIn("\r", "".join(lines))
+
+    def test_plain_lines_without_tqdm(self):
+        self.assertIn("(100%)", self.run_progress(tty=True, tqdm_installed=False))
+
+    def test_terminal_without_width_gets_plain_lines(self):
+        with mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(sys.stderr, "isatty", return_value=True), \
+                mock.patch.object(export_hf.os, "get_terminal_size", return_value=os.terminal_size((0, 0))):
+            self.assertEqual(export_hf._terminal_width(), 0)
+
+    def test_counts_are_not_bytes(self):
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdout", out):
+            export_hf.Progress("checking", 3, unit="pairs").close()
+        self.assertIn("0 pairs of 3 pairs (0%)", out.getvalue())
 
 
 class TestOtherChecks(unittest.TestCase):
