@@ -104,10 +104,12 @@ git clone https://github.com/Fraunhofer-IIS/ODAQ && cd ODAQ/benchmark
 python evaluate.py
 ```
 
-Or let the benchmark's download helper fetch the zip from this mirror instead of Zenodo; it
-checks Zenodo's MD5 and unpacks to `COLLECTION_ROOT`:
+Or let the download helper fetch the zip from this mirror instead of Zenodo; it checks
+Zenodo's MD5 and unpacks to `COLLECTION_ROOT`. For now the helper lives in the
+[turian/ODAQ](https://github.com/turian/ODAQ) fork of the benchmark repository, so clone that:
 
 ```bash
+git clone https://github.com/turian/ODAQ && cd ODAQ/benchmark
 python download_collection.py \
     --url https://huggingface.co/datasets/turian/ODAQ-Collection/resolve/zenodo-23425817/odaq-collection.zip
 ```

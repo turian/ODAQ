@@ -729,18 +729,20 @@ def _is_hardlink_copy(path: Path, source: Path) -> bool:
     return True
 
 
-def remove_link(destination: Path, source: Path | None) -> None:
+def remove_link(destination: Path, source: Path | None, check_only: bool = False) -> None:
     """Remove a link to source that link_into made earlier; refuse to remove anything else.
 
     Args:
         destination: Path inside a staging folder.
         source: What the link should point to, or None if unknown (then only symlinks go).
+        check_only: Only check that the link could be removed.
 
     Returns:
         None.
     """
     if destination.is_symlink():
-        destination.unlink()
+        if not check_only:
+            destination.unlink()
         return
     if not destination.exists():
         return
@@ -748,6 +750,8 @@ def remove_link(destination: Path, source: Path | None) -> None:
            and _is_hardlink_copy(destination, source.resolve()),
            f"{destination} is not a link made by export_hf.py; move it away or choose another "
            f"staging folder")
+    if check_only:
+        return
     if destination.is_dir():
         shutil.rmtree(destination)
     else:
@@ -1019,7 +1023,8 @@ def render_card(collection: Path, tables: dict[str, pd.DataFrame]) -> str:
     return card
 
 
-def clear_staging(folder: Path, collection: Path, zip_path: Path | None) -> None:
+def clear_staging(folder: Path, collection: Path, zip_path: Path | None,
+                  check_only: bool = False) -> None:
     """Remove a staging folder written earlier by this script.
 
     Refuses a folder holding anything but STAGED_NAMES, or a link it can't verify.
@@ -1028,6 +1033,7 @@ def clear_staging(folder: Path, collection: Path, zip_path: Path | None) -> None
         folder: Staging folder (or the partial folder of a failed run).
         collection: Collection root its odaq-collection link points to.
         zip_path: Zip its odaq-collection.zip link points to, or None.
+        check_only: Only check that the folder could be removed.
 
     Returns:
         None.
@@ -1038,8 +1044,10 @@ def clear_staging(folder: Path, collection: Path, zip_path: Path | None) -> None
     unknown = sorted(p.name for p in folder.iterdir() if p.name not in STAGED_NAMES)
     _check(not unknown, f"{folder} holds files this script did not write: {unknown}; "
                         f"choose a new staging folder")
-    remove_link(folder / TREE_NAME, collection)
-    remove_link(folder / ZIP_NAME, zip_path)
+    remove_link(folder / TREE_NAME, collection, check_only)
+    remove_link(folder / ZIP_NAME, zip_path, check_only)
+    if check_only:
+        return
     if (folder / DATA_DIR).is_dir() and not (folder / DATA_DIR).is_symlink():
         shutil.rmtree(folder / DATA_DIR)
     for name in ["README.md", DATA_DIR]:
@@ -1065,6 +1073,9 @@ def export(collection: Path, staging: Path, zip_path: Path | None, link: str,
     # Everything is written to a partial folder first, which replaces the staging folder
     # only after every check passed, so a staging folder holds one complete, checked run.
     build = staging.with_name(staging.name + ".partial")
+    # Refuse early, before hours of hashing and gigabytes of writing, if either can't be replaced.
+    for folder in (staging, build):
+        clear_staging(folder, collection, zip_path, check_only=True)
     summary = []
     print("\n[1/5] Hashing files...")
     files = build_files_table(collection)

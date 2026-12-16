@@ -371,9 +371,25 @@ class TestLinkInto(unittest.TestCase):
 
     def test_clear_staging_refuses_unknown_files(self):
         (self.staging / "metadata.parquet").write_bytes(b"old")
-        with self.assertRaisesRegex(ExportCheckError, "did not write"):
-            export_hf.clear_staging(self.staging, self.source, self.zip)
+        for check_only in (True, False):
+            with self.assertRaisesRegex(ExportCheckError, "did not write"):
+                export_hf.clear_staging(self.staging, self.source, self.zip, check_only)
         self.assertTrue((self.staging / "metadata.parquet").exists())
+
+    def test_check_only_removes_nothing(self):
+        export_hf.link_into(self.source, self.staging / "odaq-collection", "symlink")
+        (self.staging / "README.md").write_text("card")
+        export_hf.clear_staging(self.staging, self.source, self.zip, check_only=True)
+        self.assertTrue((self.staging / "odaq-collection").is_symlink())
+        self.assertTrue((self.staging / "README.md").exists())
+
+    def test_export_refuses_before_building(self):
+        (self.staging / "metadata.parquet").write_bytes(b"old")
+        with mock.patch.object(export_hf, "build_files_table") as build_files_table:
+            with self.assertRaisesRegex(ExportCheckError, "did not write"):
+                export_hf.export(self.source, self.staging, None, "symlink")
+        build_files_table.assert_not_called()
+        self.assertFalse(self.staging.with_name("staging.partial").exists())
 
 
 # ---------------------------------------------------------------------------
