@@ -12,7 +12,9 @@ files are linked unchanged; the card and four Parquet configurations are new:
     data/sessions/...          `sessions`: one row per listening-test session XML, verbatim
     data/files/...             `files`: manifest with path, size, CRC-32, SHA-256, subset
     odaq-collection/           link to COLLECTION_ROOT (plain mirror files)
-    odaq-collection.zip        link to the Zenodo zip (plain mirror file)
+
+Zenodo's zip is the canonical artifact and is not mirrored; the tree's files carry their
+SHA-256 in the `files` configuration.
 
 Every Parquet file carries the `huggingface` schema metadata that `datasets` writes, so
 the Hub and `datasets` read `reference` and `target` as Audio without a loading script.
@@ -26,7 +28,7 @@ All path columns are relative to the staging (repository) root, e.g.
 
 Usage:
     python export_hf.py                                  # config.COLLECTION_ROOT -> config.HF_STAGING_DIR
-    python export_hf.py --collection /data/odaq-collection --zip /data/odaq-collection.zip
+    python export_hf.py --collection /data/odaq-collection
     python export_hf.py --link hardlink --staging /data/hf-staging
 """
 
@@ -46,17 +48,16 @@ import pandas as pd
 import config
 from dataloaders import AES2025Loader, ANCHOR_CONDITIONS, ODAQSubsetLoader, REF_CONDITIONS
 from dataloaders_registry import LOADER_REGISTRY
+from download_collection import ODAQ_COLLECTION
 
 # ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------
 
 ZENODO_DOI = "10.5281/zenodo.23425817"
-ZENODO_ZIP_MD5 = "cd5ad8a4ae8a0a486fd2a1f6de155d75"
 
-# Folder name of the collection inside the zip and the staging folder.
+# Folder name of the collection in Zenodo's zip and in the staging folder.
 TREE_NAME = "odaq-collection"
-ZIP_NAME = "odaq-collection.zip"
 CARD_TEMPLATE = Path(__file__).resolve().parent / "hf_dataset_card.md"
 # Each configuration is written to data/<name>/test-XXXXX-of-YYYYY.parquet (one `test` split).
 DATA_DIR = "data"
@@ -77,7 +78,13 @@ BOOL_COLUMNS = {"is_anchor", "in_benchmark"}
 # (publish_hf.py); it is never uploaded.
 UPLOAD_CACHE = ".cache"
 # Everything a staging folder may hold; an earlier staging folder with anything else is left alone.
-STAGED_NAMES = {"README.md", DATA_DIR, TREE_NAME, ZIP_NAME, UPLOAD_CACHE}
+STAGED_NAMES = {"README.md", DATA_DIR, TREE_NAME, UPLOAD_CACHE}
+# Earlier versions staged Zenodo's zip; the mirror no longer includes it, so a staging folder
+# that still holds it is refused with this explanation.
+OLD_ZIP_NAME = "odaq-collection.zip"
+OLD_ZIP_REFUSAL = (f"{OLD_ZIP_NAME} was staged by an earlier version of export_hf.py; the mirror no "
+                   f"longer includes Zenodo's zip. Remove that link (the zip itself is elsewhere) "
+                   f"or choose a new staging folder")
 
 # Results CSV -> folder holding its listening-test session XMLs.
 SESSION_DIRS = {
@@ -194,7 +201,7 @@ def build_files_table(collection: Path) -> pd.DataFrame:
 
     Returns:
         One row per file: path, subset (top-level folder, empty for root files),
-        size, CRC-32 (as in the zip) and SHA-256, plus for WAV files the header's
+        size, CRC-32 (as in Zenodo's zip) and SHA-256, plus for WAV files the header's
         sample rate, channels, frames and encoding (soundfile's format/subtype,
         e.g. "WAVEX/PCM_24").
     """
@@ -233,34 +240,6 @@ def build_files_table(collection: Path) -> pd.DataFrame:
                   f"{elapsed:.0f} s")
     return pd.DataFrame(rows, columns=FILES_COLUMNS).astype(
         {"sample_rate": "Int64", "channels": "Int64", "frames": "Int64"})
-
-
-def check_zip(zip_path: Path, files: pd.DataFrame) -> str:
-    """Check the zip's MD5 against Zenodo and its entries against the unpacked tree.
-
-    Args:
-        zip_path: The Zenodo zip.
-        files: Manifest of the unpacked tree.
-
-    Returns:
-        A one-line result for the summary.
-    """
-    import zipfile
-
-    md5 = hashlib.md5()
-    with open(zip_path, "rb") as handle:
-        while chunk := handle.read(1 << 22):
-            md5.update(chunk)
-    _check(md5.hexdigest() == ZENODO_ZIP_MD5,
-           f"{zip_path}: MD5 {md5.hexdigest()} differs from Zenodo's {ZENODO_ZIP_MD5}")
-    with zipfile.ZipFile(zip_path) as archive:
-        entries = {i.filename: (i.file_size, f"{i.CRC:08x}")
-                   for i in archive.infolist() if not i.is_dir()}
-    tree = {r["path"]: (r["size"], r["crc32"]) for r in files.to_dict("records")}
-    _check(entries == tree,
-           f"zip and tree differ: {len(set(entries) ^ set(tree))} paths only on one side, "
-           f"{sum(entries[p] != tree[p] for p in set(entries) & set(tree))} with other size/CRC")
-    return f"zip MD5 {ZENODO_ZIP_MD5} matches Zenodo; {len(entries)} entries match the tree"
 
 
 # ---------------------------------------------------------------------------
@@ -725,15 +704,11 @@ def _absolute(path: Path) -> Path:
 
 
 def _is_hardlink_copy(path: Path, source: Path) -> bool:
-    """Whether path is a hard-linked copy of source, as link_into makes: same inodes, nothing else."""
+    """Whether folder path is a hard-linked copy of folder source, as link_into makes: same inodes, nothing else."""
     def same(a: Path, b: Path) -> bool:
         return b.is_file() and (a.stat().st_dev, a.stat().st_ino) == (b.stat().st_dev, b.stat().st_ino)
 
-    if path.is_symlink():
-        return False
-    if source.is_file():
-        return path.is_file() and same(path, source)
-    if not (path.is_dir() and source.is_dir()):
+    if path.is_symlink() or not (path.is_dir() and source.is_dir()):
         return False
     for item in path.rglob("*"):
         if item.is_symlink() or (item.is_file() and not same(item, source / item.relative_to(path))):
@@ -741,12 +716,12 @@ def _is_hardlink_copy(path: Path, source: Path) -> bool:
     return True
 
 
-def remove_link(destination: Path, source: Path | None, check_only: bool = False) -> None:
+def remove_link(destination: Path, source: Path, check_only: bool = False) -> None:
     """Remove a link to source that link_into made earlier; refuse to remove anything else.
 
     Args:
         destination: Path inside a staging folder.
-        source: What the link should point to, or None if unknown (then only symlinks go).
+        source: Folder the link should point to.
         check_only: Only check that the link could be removed.
 
     Returns:
@@ -758,37 +733,32 @@ def remove_link(destination: Path, source: Path | None, check_only: bool = False
         return
     if not destination.exists():
         return
-    _check(source is not None and _absolute(destination) != source.resolve()
+    _check(_absolute(destination) != source.resolve()
            and _is_hardlink_copy(destination, source.resolve()),
            f"{destination} is not a link made by export_hf.py; move it away or choose another "
            f"staging folder")
-    if check_only:
-        return
-    if destination.is_dir():
+    if not check_only:
         shutil.rmtree(destination)
-    else:
-        destination.unlink()
 
 
 def link_into(source: Path, destination: Path, mode: str) -> None:
-    """Link a file or folder into the staging folder without copying its bytes.
+    """Link a folder into the staging folder without copying its bytes.
 
     Args:
-        source: File or folder to link.
+        source: Folder to link.
         destination: Path inside the staging folder.
-        mode: "symlink" (one link) or "hardlink" (folders are rebuilt with hard-linked files).
+        mode: "symlink" (one link) or "hardlink" (the folder is rebuilt with hard-linked files).
 
     Returns:
         None.
     """
     source, target = source.resolve(), _absolute(destination)
+    _check(source.is_dir(), f"{source} is not a folder")
     _check(target != source and target not in source.parents and source not in target.parents,
            f"{destination} would replace, contain or sit inside the source {source}")
     remove_link(destination, source)
     if mode == "symlink":
-        destination.symlink_to(source.resolve(), target_is_directory=source.is_dir())
-    elif source.is_file():
-        destination.hardlink_to(source)
+        destination.symlink_to(source, target_is_directory=True)
     else:
         for path in sorted(source.rglob("*")):
             target = destination / path.relative_to(source)
@@ -1031,7 +1001,7 @@ def render_card(collection: Path, tables: dict[str, pd.DataFrame]) -> str:
         "num_benchmark_pairs": f"{int(pairs['in_benchmark'].sum()):,}",
         "num_files": f"{len(files):,}",
         "num_bytes": f"{int(files['size'].sum()):,}",
-        "zip_md5": ZENODO_ZIP_MD5,
+        "zip_md5": ODAQ_COLLECTION.md5,
         "subset_references": subsets,
     }
     card = CARD_TEMPLATE.read_text(encoding="utf-8")
@@ -1042,8 +1012,7 @@ def render_card(collection: Path, tables: dict[str, pd.DataFrame]) -> str:
     return card
 
 
-def clear_staging(folder: Path, collection: Path, zip_path: Path | None,
-                  check_only: bool = False) -> None:
+def clear_staging(folder: Path, collection: Path, check_only: bool = False) -> None:
     """Remove a staging folder written earlier by this script.
 
     Refuses a folder holding anything but STAGED_NAMES, or a link it can't verify.
@@ -1051,7 +1020,6 @@ def clear_staging(folder: Path, collection: Path, zip_path: Path | None,
     Args:
         folder: Staging folder (or the partial folder of a failed run).
         collection: Collection root its odaq-collection link points to.
-        zip_path: Zip its odaq-collection.zip link points to, or None.
         check_only: Only check that the folder could be removed.
 
     Returns:
@@ -1061,10 +1029,10 @@ def clear_staging(folder: Path, collection: Path, zip_path: Path | None,
         return
     _check(folder.is_dir() and not folder.is_symlink(), f"{folder} is not a folder")
     unknown = sorted(p.name for p in folder.iterdir() if p.name not in STAGED_NAMES)
+    _check(OLD_ZIP_NAME not in unknown, f"{folder}: {OLD_ZIP_REFUSAL}")
     _check(not unknown, f"{folder} holds files this script did not write: {unknown}; "
                         f"choose a new staging folder")
     remove_link(folder / TREE_NAME, collection, check_only)
-    remove_link(folder / ZIP_NAME, zip_path, check_only)
     cache = folder / UPLOAD_CACHE
     _check(not (cache.exists() or cache.is_symlink())
            or (cache.is_dir() and not cache.is_symlink()
@@ -1081,14 +1049,12 @@ def clear_staging(folder: Path, collection: Path, zip_path: Path | None,
     folder.rmdir()
 
 
-def export(collection: Path, staging: Path, zip_path: Path | None, link: str,
-           shard_bytes: int = PAIRS_SHARD_BYTES) -> list[str]:
+def export(collection: Path, staging: Path, link: str, shard_bytes: int = PAIRS_SHARD_BYTES) -> list[str]:
     """Build, check and write the staging folder.
 
     Args:
         collection: Collection root.
         staging: Staging folder to create or update.
-        zip_path: The Zenodo zip, or None to stage without it.
         link: "symlink" or "hardlink".
         shard_bytes: Embedded audio per `pairs` shard.
 
@@ -1100,12 +1066,10 @@ def export(collection: Path, staging: Path, zip_path: Path | None, link: str,
     build = staging.with_name(staging.name + ".partial")
     # Refuse early, before hours of hashing and gigabytes of writing, if either can't be replaced.
     for folder in (staging, build):
-        clear_staging(folder, collection, zip_path, check_only=True)
+        clear_staging(folder, collection, check_only=True)
     summary = []
     print("\n[1/5] Hashing files...")
     files = build_files_table(collection)
-    if zip_path is not None:
-        summary.append(check_zip(zip_path, files))
 
     print("\n[2/5] Reading sessions and ratings...")
     sessions, test_files = load_sessions(collection)
@@ -1117,11 +1081,9 @@ def export(collection: Path, staging: Path, zip_path: Path | None, link: str,
     pairs, ratings = attach_ratings(pairs, ratings)
 
     print(f"\n[4/5] Staging into {build}...")
-    clear_staging(build, collection, zip_path)
+    clear_staging(build, collection)
     build.mkdir(parents=True)
     link_into(collection, build / TREE_NAME, link)
-    if zip_path is not None:
-        link_into(zip_path, build / ZIP_NAME, link)
     pairs = attach_sample_rates(pairs, files)
     summary.append(check_audio_paths(pairs, files, build))
     summary.extend(check_counts(pairs, ratings, sessions, files, csv_rows))
@@ -1171,7 +1133,7 @@ def export(collection: Path, staging: Path, zip_path: Path | None, link: str,
     (build / "README.md").write_text(render_card(collection, tables), encoding="utf-8")
     summary.append(f"README.md: {(build / 'README.md').stat().st_size:,} bytes")
 
-    clear_staging(staging, collection, zip_path)
+    clear_staging(staging, collection)
     build.rename(staging)
     summary.append(f"staging folder holds only this run: {sorted(p.name for p in staging.iterdir())}")
     return summary
@@ -1188,11 +1150,8 @@ def _main() -> None:
                         help="odaq-collection folder (default: config.COLLECTION_ROOT)")
     parser.add_argument("--staging", type=Path, default=config.HF_STAGING_DIR,
                         help="staging folder to write (default: config.HF_STAGING_DIR)")
-    parser.add_argument("--zip", type=Path, default=None,
-                        help=f"the Zenodo {ZIP_NAME} (default: next to the collection folder)")
-    parser.add_argument("--no-zip", action="store_true", help=f"stage without {ZIP_NAME}")
     parser.add_argument("--link", choices=["symlink", "hardlink"], default="symlink",
-                        help="how to place the collection and zip in the staging folder")
+                        help="how to place the collection in the staging folder")
     parser.add_argument("--shard-mb", type=float, default=PAIRS_SHARD_BYTES / 1e6,
                         help="embedded audio per pairs shard in MB (default: %(default).0f)")
     args = parser.parse_args()
@@ -1200,24 +1159,16 @@ def _main() -> None:
     collection = args.collection.resolve()
     if not collection.is_dir():
         sys.exit(f"ERROR: collection folder does not exist: {collection}")
-    zip_path = None
-    if not args.no_zip:
-        zip_path = (args.zip or collection.parent / ZIP_NAME).resolve()
-        if not zip_path.is_file():
-            sys.exit(f"ERROR: {zip_path} not found; pass --zip PATH or --no-zip")
     staging = args.staging.resolve()
     for folder in (staging, staging.with_name(staging.name + ".partial")):
-        for source in (collection, zip_path):
-            if source is not None and (folder == source or source in folder.parents
-                                       or folder in source.parents):
-                sys.exit(f"ERROR: the staging folder and {source} must not contain each other")
+        if folder == collection or collection in folder.parents or folder in collection.parents:
+            sys.exit(f"ERROR: the staging folder and {collection} must not contain each other")
 
     print(f"Collection : {collection}")
-    print(f"Zip        : {zip_path or '(not staged)'}")
     print(f"Staging    : {staging} ({args.link})")
     start = time.monotonic()
     try:
-        summary = export(collection, staging, zip_path, args.link, int(args.shard_mb * 1e6))
+        summary = export(collection, staging, args.link, int(args.shard_mb * 1e6))
     except ExportCheckError as error:
         sys.exit(f"\nCHECK FAILED: {error}")
     print(f"\nSUMMARY ({time.monotonic() - start:.0f} s)")

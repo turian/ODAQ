@@ -31,7 +31,6 @@ TREE = {
     "odaq-collection/2025-aes/item/reference.wav": b"RIFF reference audio",
     "odaq-collection/2025-aes/item/target.wav": b"RIFF target audio",
 }
-ZIP_BYTES = b"PK zip bytes"
 
 
 def sha256(data: bytes) -> str:
@@ -57,7 +56,6 @@ class StagingTestCase(unittest.TestCase):
         for path, data in TREE.items():
             (self.staging / path).parent.mkdir(parents=True, exist_ok=True)
             (self.staging / path).write_bytes(data)
-        (self.staging / "odaq-collection.zip").write_bytes(ZIP_BYTES)
         (self.staging / "README.md").write_text("---\nconfigs: []\n---\ncard\n")
         for name in export_hf.CONFIGS:
             (self.staging / "data" / name).mkdir(parents=True)
@@ -66,12 +64,13 @@ class StagingTestCase(unittest.TestCase):
         (self.staging / "data/pairs/test-00001-of-00002.parquet").write_bytes(b"pairs 1")
         (self.staging / "data/ratings/test-00000-of-00001.parquet").write_bytes(b"ratings")
         (self.staging / "data/sessions/test-00000-of-00001.parquet").write_bytes(b"sessions")
-        # The fixture zip stands in for Zenodo's.
-        patches = [mock.patch.object(publish_hf, "ZENODO_ZIP_MD5", hashlib.md5(ZIP_BYTES).hexdigest()),
-                   mock.patch.object(publish_hf, "ODAQ_COLLECTION", SimpleNamespace(size=len(ZIP_BYTES)))]
-        for patch in patches:
-            patch.start()
-            self.addCleanup(patch.stop)
+        self.manifest = self.root / "manifest.csv"
+        files_table(TREE).assign(subset="", crc32="0").to_csv(self.manifest, index=False)
+        # The fixture tree stands in for the Zenodo record.
+        record = SimpleNamespace(file_count=len(TREE), total_bytes=sum(len(b) for b in TREE.values()))
+        patch = mock.patch.object(publish_hf, "ODAQ_COLLECTION", record)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -92,20 +91,27 @@ class StagingTestCase(unittest.TestCase):
 class TestPlanUpload(StagingTestCase):
     def test_complete_folder(self):
         plan = {f.path: f for f in self.plan()}
-        self.assertEqual(len(plan), len(TREE) + 1 + 1 + 5)
-        self.assertEqual({f.kind for f in plan.values()}, {"card", "table", "tree", "zip"})
+        self.assertEqual(len(plan), len(TREE) + 1 + 5)
+        self.assertEqual({f.kind for f in plan.values()}, {"card", "table", "tree"})
         wav = "odaq-collection/2025-aes/item/target.wav"
         self.assertEqual((plan[wav].size, plan[wav].sha256, plan[wav].git_oid),
                          (len(TREE[wav]), sha256(TREE[wav]), git_oid(TREE[wav])))
-        self.assertEqual(plan["odaq-collection.zip"].md5, hashlib.md5(ZIP_BYTES).hexdigest())
 
     def test_manifest_that_matches(self):
-        manifest = self.root / "manifest.csv"
-        files_table(TREE).assign(subset="", crc32="0").to_csv(manifest, index=False)
-        self.assertEqual(len(self.plan(manifest=manifest)), 10)
+        self.assertEqual(len(self.plan(manifest=self.manifest)), 9)
+
+    def test_tree_must_match_the_zenodo_record(self):
+        with mock.patch.object(publish_hf, "ODAQ_COLLECTION",
+                               SimpleNamespace(file_count=len(TREE), total_bytes=1)):
+            self.assertRefused("3 files with .* bytes, the Zenodo record has 3 files with 1 bytes")
+
+    def test_old_zip_is_refused_with_an_explanation(self):
+        (self.staging / "odaq-collection.zip").write_bytes(b"PK")
+        self.assertRefused("staged by an earlier version .* no longer includes Zenodo's zip")
 
     def test_unexpected_files_are_refused(self):
-        for path in ["notes.txt", "data/pairs/extra.parquet", "data/other/test-00000-of-00001.parquet",
+        for path in ["notes.txt", "data/pairs/extra.parquet",
+                     "data/other/test-00000-of-00001.parquet",
                      ".DS_Store", ".cache/other/file"]:
             with self.subTest(path=path):
                 (self.staging / path).parent.mkdir(parents=True, exist_ok=True)
@@ -125,9 +131,9 @@ class TestPlanUpload(StagingTestCase):
         self.assertRefused("symlinks.*--link hardlink")
 
     def test_symlinked_file_is_refused(self):
-        zip_path = self.staging / "odaq-collection.zip"
-        zip_path.rename(self.root / "odaq-collection.zip")
-        zip_path.symlink_to(self.root / "odaq-collection.zip")
+        card = self.staging / "README.md"
+        card.rename(self.root / "README.md")
+        card.symlink_to(self.root / "README.md")
         self.assertRefused("symlinks")
 
     def test_tree_must_match_the_files_table(self):
@@ -146,16 +152,6 @@ class TestPlanUpload(StagingTestCase):
         changed["odaq-collection/README.md"] = b"other"
         files_table(changed).to_csv(manifest, index=False)
         self.assertRefused("README.md: manifest has size", manifest=manifest)
-
-    def test_zip_must_match_zenodo(self):
-        (self.staging / "odaq-collection.zip").write_bytes(b"PK other")
-        self.assertRefused("MD5 .* Zenodo has")
-        (self.staging / "odaq-collection.zip").unlink()
-        self.assertRefused("odaq-collection.zip: missing")
-        self.assertEqual(len(self.plan(with_zip=False)), 9)
-
-    def test_zip_present_with_no_zip_is_refused(self):
-        self.assertRefused("present although --no-zip", with_zip=False)
 
     def test_incomplete_shards_are_refused(self):
         (self.staging / "data/pairs/test-00001-of-00002.parquet").unlink()
@@ -197,7 +193,7 @@ class FakeApi:
 
     def list_repo_tree(self, repo_id, repo_type, revision, recursive):
         self.calls.append(("list_repo_tree", revision))
-        return [remote_entry(p, d, lfs=p.endswith((".wav", ".zip", ".parquet"))) for p, d in self.files.items()]
+        return [remote_entry(p, d, lfs=p.endswith((".wav", ".parquet"))) for p, d in self.files.items()]
 
     def upload_large_folder(self, repo_id, folder_path, repo_type):
         self.calls.append(("upload", folder_path))
@@ -229,7 +225,7 @@ class TestPublish(StagingTestCase):
         self.assertIn(("create_repo", True), api.calls)
         self.assertIn(("create_tag", "zenodo-1", "commit2"), api.calls)
         self.assertIn(("list_repo_tree", "commit2"), api.calls)  # verified the commit it tagged
-        self.assertIn("all 10 files match", summary)
+        self.assertIn("all 9 files match", summary)
         self.assertTrue(api.private)
 
     def test_mismatch_is_not_tagged(self):
@@ -290,11 +286,11 @@ class TestCompareRemote(StagingTestCase):
         card = next(f for f in plan if f.kind == "card")
         remote[card.path] = remote_entry(card.path, b"other card text", lfs=False)
         remote["extra.bin"] = remote_entry("extra.bin", b"x", lfs=True)
-        del remote["odaq-collection.zip"]
+        del remote["odaq-collection/README.md"]
         problems = "\n".join(publish_hf.compare_remote(plan, remote))
         self.assertIn("README.md: Hub size", problems)
         self.assertIn("extra.bin: on the Hub but not in the staging folder", problems)
-        self.assertIn("odaq-collection.zip: missing on the Hub", problems)
+        self.assertIn("odaq-collection/README.md: missing on the Hub", problems)
 
 
 # ---------------------------------------------------------------------------
@@ -319,12 +315,24 @@ class TestMain(StagingTestCase):
         (self.staging / "notes.txt").write_text("x")
         api = mock.Mock()
         with mock.patch("sys.stderr"):
-            self.assertEqual(self.run_main("--repo-id", "user/mirror", "--upload", api=api), 1)
+            self.assertEqual(self.run_main("--repo-id", "user/mirror", "--manifest", str(self.manifest),
+                                           "--upload", api=api), 1)
+        self.assertEqual(api.mock_calls, [])
+
+    def test_upload_requires_a_manifest(self):
+        api = mock.Mock()
+        with mock.patch("sys.stderr") as stderr, mock.patch.object(publish_hf, "plan_upload") as plan:
+            with self.assertRaises(SystemExit) as exit_:
+                self.run_main("--repo-id", "user/mirror", "--upload", api=api)
+        self.assertEqual(exit_.exception.code, 2)
+        self.assertIn("--upload requires --manifest", "".join(str(c) for c in stderr.mock_calls))
+        plan.assert_not_called()
         self.assertEqual(api.mock_calls, [])
 
     def test_upload(self):
         api = FakeApi()
-        self.assertEqual(self.run_main("--repo-id", "user/mirror", "--upload", "--private",
+        self.assertEqual(self.run_main("--repo-id", "user/mirror", "--manifest", str(self.manifest),
+                                       "--upload", "--private",
                                        "--tag", "zenodo-1", api=api), 0)
         self.assertEqual(api.tags, {"zenodo-1": "commit2"})
 
@@ -337,17 +345,16 @@ class TestClearStagingAfterUpload(StagingTestCase):
     def setUp(self) -> None:
         super().setUp()
         shutil.rmtree(self.staging / "odaq-collection")  # not links: clear_staging would refuse them
-        (self.staging / "odaq-collection.zip").unlink()
 
     def test_upload_metadata_is_removed(self):
         (self.staging / ".cache/huggingface/upload").mkdir(parents=True)
-        export_hf.clear_staging(self.staging, self.root / "collection", None)
+        export_hf.clear_staging(self.staging, self.root / "collection")
         self.assertFalse(self.staging.exists())
 
     def test_other_cache_content_is_kept(self):
         (self.staging / ".cache/other").mkdir(parents=True)
         with self.assertRaisesRegex(export_hf.ExportCheckError, "more than huggingface_hub"):
-            export_hf.clear_staging(self.staging, self.root / "collection", None, check_only=True)
+            export_hf.clear_staging(self.staging, self.root / "collection", check_only=True)
         self.assertTrue((self.staging / ".cache/other").exists())
 
 
