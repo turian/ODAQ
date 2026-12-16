@@ -216,7 +216,8 @@ class Progress:
 
     In a terminal with tqdm installed, a tqdm bar; otherwise (tqdm missing, or the output
     redirected to a log) one plain line every PROGRESS_SECONDS and a final line, so logs
-    stay readable. tqdm stays an optional dependency.
+    stay readable. tqdm stays an optional dependency. Nothing is shown for a total of 0.
+    Use it as a context manager, so the display is closed when a check fails.
     """
 
     def __init__(self, desc: str, total: float, unit: str = "B") -> None:
@@ -229,9 +230,10 @@ class Progress:
         """
         self.desc, self.total, self.unit = desc, total, unit
         self.done, self.start = 0.0, time.monotonic()
-        self.last_line = self.start
+        self.last_line, self.printed = self.start, None  # self.printed: done at the last plain line
         self.bar = None
-        if _terminal_width() > 0:  # tqdm draws nothing on a terminal without a width
+        # Nothing to do: show nothing. tqdm draws nothing on a terminal without a width.
+        if total > 0 and _terminal_width() > 0:
             try:
                 from tqdm import tqdm
             except ImportError:
@@ -245,7 +247,7 @@ class Progress:
         self.done += amount
         if self.bar is not None:
             self.bar.update(amount)
-        elif time.monotonic() - self.last_line >= PROGRESS_SECONDS:
+        elif self.total > 0 and time.monotonic() - self.last_line >= PROGRESS_SECONDS:
             self._line()
 
     def write(self, message: str) -> None:
@@ -256,15 +258,15 @@ class Progress:
             print(message, flush=True)
 
     def close(self) -> None:
-        """Finish the display with a final line."""
+        """Finish the display with a final line, unless the last plain line already showed it."""
         if self.bar is not None:
             self.bar.close()
-        else:
+        elif self.total > 0 and self.printed != self.done:
             self._line()
 
     def _line(self) -> None:
         now = time.monotonic()
-        elapsed, self.last_line = now - self.start, now
+        elapsed, self.last_line, self.printed = now - self.start, now, self.done
         rate = self.done / elapsed if elapsed > 0 else 0.0
         if self.done >= self.total:
             eta = "done"
@@ -304,32 +306,31 @@ def build_files_table(collection: Path) -> pd.DataFrame:
 
     paths = sorted(p for p in collection.rglob("*") if p.is_file())
     rows = []
-    progress = Progress(f"hashing {len(paths):,} files", sum(p.stat().st_size for p in paths))
-    for path in paths:
-        crc, sha = 0, hashlib.sha256()
-        with open(path, "rb") as handle:
-            while chunk := handle.read(1 << 22):
-                crc = zlib.crc32(chunk, crc)
-                sha.update(chunk)
-                progress.update(len(chunk))
-        rel = path.relative_to(collection)
-        size = path.stat().st_size
-        row = {
-            "path": _tree_path(rel),
-            "subset": rel.parts[0] if len(rel.parts) > 1 else None,
-            "size": size,
-            "crc32": f"{crc:08x}",
-            "sha256": sha.hexdigest(),
-        }
-        if path.suffix.lower() == ".wav":
-            try:
-                info = sf.info(str(path))
-            except RuntimeError as error:
-                raise ExportCheckError(f"{rel}: unreadable WAV header ({error})") from None
-            row.update(sample_rate=info.samplerate, channels=info.channels, frames=info.frames,
-                       encoding=f"{info.format}/{info.subtype}")
-        rows.append(row)
-    progress.close()
+    with Progress(f"hashing {len(paths):,} files", sum(p.stat().st_size for p in paths)) as progress:
+        for path in paths:
+            crc, sha = 0, hashlib.sha256()
+            with open(path, "rb") as handle:
+                while chunk := handle.read(1 << 22):
+                    crc = zlib.crc32(chunk, crc)
+                    sha.update(chunk)
+                    progress.update(len(chunk))
+            rel = path.relative_to(collection)
+            size = path.stat().st_size
+            row = {
+                "path": _tree_path(rel),
+                "subset": rel.parts[0] if len(rel.parts) > 1 else None,
+                "size": size,
+                "crc32": f"{crc:08x}",
+                "sha256": sha.hexdigest(),
+            }
+            if path.suffix.lower() == ".wav":
+                try:
+                    info = sf.info(str(path))
+                except RuntimeError as error:
+                    raise ExportCheckError(f"{rel}: unreadable WAV header ({error})") from None
+                row.update(sample_rate=info.samplerate, channels=info.channels, frames=info.frames,
+                           encoding=f"{info.format}/{info.subtype}")
+            rows.append(row)
     return pd.DataFrame(rows, columns=FILES_COLUMNS).astype(
         {"sample_rate": "Int64", "channels": "Int64", "frames": "Int64"})
 
@@ -1054,22 +1055,22 @@ def write_pairs(pairs: pd.DataFrame, files: pd.DataFrame, staging: Path,
     schema = _arrow_schema(AUDIO_COLUMNS + list(pairs.columns))
     metadata_schema = pa.schema([schema.field(c) for c in pairs.columns])
     folder, paths = _clear_config(staging, "pairs"), []
-    progress = Progress(f"writing {len(shards)} pairs shards", float(row_bytes.sum()))
-    for index, rows in enumerate(shards):
-        path = folder / _shard_name(index, len(shards))
-        with pq.ParquetWriter(path, schema, **_writer_options(schema)) as writer:
-            for start in range(0, len(rows), PAIRS_ROW_GROUP_SIZE):
-                batch = pairs.iloc[rows[start:start + PAIRS_ROW_GROUP_SIZE]]
-                columns = {c: pa.array([audio(p) for p in batch[f"{c}_file_name"]], schema.field(c).type)
-                           for c in AUDIO_COLUMNS}
-                table = pa.Table.from_pandas(batch, schema=metadata_schema, preserve_index=False)
-                for position, column in enumerate(AUDIO_COLUMNS):
-                    table = table.add_column(position, schema.field(column), columns[column])
-                writer.write_table(table.replace_schema_metadata(schema.metadata))
-                progress.update(float(row_bytes[rows[start:start + PAIRS_ROW_GROUP_SIZE]].sum()))
-        paths.append(path)
-        progress.write(f"  wrote {path.name}: {len(rows)} pairs, {path.stat().st_size / 1e6:.0f} MB")
-    progress.close()
+    with Progress(f"writing {len(shards)} pairs shards", float(row_bytes.sum())) as progress:
+        for index, rows in enumerate(shards):
+            path = folder / _shard_name(index, len(shards))
+            with pq.ParquetWriter(path, schema, **_writer_options(schema)) as writer:
+                for start in range(0, len(rows), PAIRS_ROW_GROUP_SIZE):
+                    batch = pairs.iloc[rows[start:start + PAIRS_ROW_GROUP_SIZE]]
+                    columns = {c: pa.array([audio(p) for p in batch[f"{c}_file_name"]],
+                                           schema.field(c).type)
+                               for c in AUDIO_COLUMNS}
+                    table = pa.Table.from_pandas(batch, schema=metadata_schema, preserve_index=False)
+                    for position, column in enumerate(AUDIO_COLUMNS):
+                        table = table.add_column(position, schema.field(column), columns[column])
+                    writer.write_table(table.replace_schema_metadata(schema.metadata))
+                    progress.update(float(row_bytes[rows[start:start + PAIRS_ROW_GROUP_SIZE]].sum()))
+            paths.append(path)
+            progress.write(f"  wrote {path.name}: {len(rows)} pairs, {path.stat().st_size / 1e6:.0f} MB")
     return paths
 
 
@@ -1095,32 +1096,33 @@ def check_written(paths: dict[str, list[Path]], tables: dict[str, pd.DataFrame],
     audio_bytes = 0.0
     if "pairs" in paths:
         audio_bytes = float(sum(sizes[tables["pairs"][f"{c}_file_name"]].sum() for c in AUDIO_COLUMNS))
-    progress = Progress("re-reading embedded audio", audio_bytes)
-    for name, written in paths.items():
-        rows, size, groups = 0, 0, 0
-        expected = [*AUDIO_COLUMNS, *tables[name].columns] if name == "pairs" else list(tables[name].columns)
-        for path in written:
-            parquet = pq.ParquetFile(path)
-            schema = parquet.schema_arrow
-            _check(schema.names == expected, f"{path.name}: columns {schema.names}")
-            features = json.loads(schema.metadata[b"huggingface"])["info"]["features"]
-            _check(list(features) == expected, f"{path.name}: huggingface features {list(features)}")
-            rows += parquet.metadata.num_rows
-            groups += parquet.metadata.num_row_groups
-            size += path.stat().st_size
+    with Progress("re-reading embedded audio", audio_bytes) as progress:
+        for name, written in paths.items():
+            rows, size, groups = 0, 0, 0
+            expected = list(tables[name].columns)
             if name == "pairs":
-                for group in range(parquet.metadata.num_row_groups):
-                    cells = parquet.read_row_group(group, columns=AUDIO_COLUMNS).to_pylist()
-                    for cell in (c for row in cells for c in row.values()):
-                        digest = hashlib.sha256(cell["bytes"]).hexdigest()
-                        _check(digest == hashes[cell["path"]],
-                               f"{path.name}: embedded {cell['path']} differs from the file")
-                        progress.update(len(cell["bytes"]))
-        _check(rows == len(tables[name]), f"{name}: wrote {rows} rows, expected {len(tables[name])}")
-        detail = "; every embedded WAV matches its SHA-256" if name == "pairs" else ""
-        lines.append(f"{DATA_DIR}/{name}: {rows:,} rows in {len(written)} file(s), {groups} row groups, "
-                     f"{size:,} bytes{detail}")
-    progress.close()
+                expected = [*AUDIO_COLUMNS, *expected]
+            for path in written:
+                parquet = pq.ParquetFile(path)
+                schema = parquet.schema_arrow
+                _check(schema.names == expected, f"{path.name}: columns {schema.names}")
+                features = json.loads(schema.metadata[b"huggingface"])["info"]["features"]
+                _check(list(features) == expected, f"{path.name}: huggingface features {list(features)}")
+                rows += parquet.metadata.num_rows
+                groups += parquet.metadata.num_row_groups
+                size += path.stat().st_size
+                if name == "pairs":
+                    for group in range(parquet.metadata.num_row_groups):
+                        cells = parquet.read_row_group(group, columns=AUDIO_COLUMNS).to_pylist()
+                        for cell in (c for row in cells for c in row.values()):
+                            digest = hashlib.sha256(cell["bytes"]).hexdigest()
+                            _check(digest == hashes[cell["path"]],
+                                   f"{path.name}: embedded {cell['path']} differs from the file")
+                            progress.update(len(cell["bytes"]))
+            _check(rows == len(tables[name]), f"{name}: wrote {rows} rows, expected {len(tables[name])}")
+            detail = "; every embedded WAV matches its SHA-256" if name == "pairs" else ""
+            lines.append(f"{DATA_DIR}/{name}: {rows:,} rows in {len(written)} file(s), {groups} row groups, "
+                         f"{size:,} bytes{detail}")
     return lines
 
 
