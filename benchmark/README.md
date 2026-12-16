@@ -160,12 +160,13 @@ comes with the ODAQ collection (downloaded separately, see step 1) and is read f
 
 [export_hf.py](export_hf.py) writes a local staging folder for a Hugging Face dataset
 mirror of the collection: a dataset card rendered from [hf_dataset_card.md](hf_dataset_card.md),
-links to the unchanged `odaq-collection/` folder and `odaq-collection.zip`, and four Parquet
+a link to the unchanged `odaq-collection/` folder, and four Parquet
 configurations under `data/`: `pairs` (one row per pair, with the original reference and
-target WAV files embedded as audio columns), `ratings`, `sessions` and `files`:
+target WAV files embedded as audio columns), `ratings`, `sessions` and `files`. Zenodo's
+zip is the canonical artifact and is not mirrored; `files` holds each tree file's SHA-256:
 
 ```bash
-python export_hf.py --zip /path/to/odaq-collection.zip --staging /path/to/hf-staging
+python export_hf.py --collection /path/to/odaq-collection --staging /path/to/hf-staging
 ```
 
 Pairs come from `LOADER_REGISTRY` unchanged and ratings straight from the results CSVs.
@@ -182,14 +183,14 @@ Stage with `--link hardlink` first, since `huggingface_hub` skips symlinked fold
 `--upload` it is a dry run that lists every file with its size and SHA-256:
 
 ```bash
-python export_hf.py --zip /path/to/odaq-collection.zip --staging /path/to/hf-staging --link hardlink
+python export_hf.py --collection /path/to/odaq-collection --staging /path/to/hf-staging --link hardlink
 python publish_hf.py --staging /path/to/hf-staging --repo-id USER/ODAQ-Collection
 python publish_hf.py --staging /path/to/hf-staging --repo-id USER/ODAQ-Collection --upload --tag zenodo-23425817
 ```
 
 Before uploading, it checks that the folder holds only what `export_hf.py` writes, that the
 tree matches the folder's own `files` table (and a `download_collection.py --manifest`, if
-given with `--manifest`), and that the zip matches Zenodo's size and MD5. The upload is split
+given with `--manifest`). The upload is split
 into several commits and resumes when run again; nothing on the Hub is deleted. Afterwards
 every remote file's size and checksum is compared with the local one, and the commit is tagged
 only if all match. Credentials come from `huggingface_hub` (`hf auth login` or `HF_TOKEN`).

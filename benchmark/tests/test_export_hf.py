@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import sys
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -350,8 +351,6 @@ class TestLinkInto(unittest.TestCase):
         self.source = self.root / "src" / "odaq-collection"
         (self.source / "sub").mkdir(parents=True)
         (self.source / "sub" / "a.wav").write_bytes(b"audio")
-        self.zip = self.root / "src" / "odaq-collection.zip"
-        self.zip.write_bytes(b"zip")
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -364,12 +363,10 @@ class TestLinkInto(unittest.TestCase):
         self.assertEqual((collection / "sub" / "a.wav").read_bytes(), b"audio")
         self.assertFalse(collection.is_symlink())
 
-    def test_zip_inside_staging_is_refused(self):
-        zip_path = self.staging / "odaq-collection.zip"
-        self.zip.rename(zip_path)
+    def test_staging_inside_collection_is_refused(self):
         with self.assertRaisesRegex(ExportCheckError, "would replace"):
-            export_hf.link_into(zip_path, zip_path, "hardlink")
-        self.assertEqual(zip_path.read_bytes(), b"zip")
+            export_hf.link_into(self.source, self.source / "sub" / "staging", "hardlink")
+        self.assertEqual(sorted(p.name for p in (self.source / "sub").iterdir()), ["a.wav"])
 
     def test_foreign_folder_and_file_are_kept(self):
         foreign = self.staging / "odaq-collection"
@@ -378,10 +375,11 @@ class TestLinkInto(unittest.TestCase):
         with self.assertRaisesRegex(ExportCheckError, "not a link made by export_hf.py"):
             export_hf.link_into(self.source, foreign, "symlink")
         self.assertEqual((foreign / "sub" / "a.wav").read_bytes(), b"other")
-        (self.staging / "odaq-collection.zip").write_bytes(b"other zip")
+        shutil.rmtree(foreign)
+        foreign.write_bytes(b"other file")
         with self.assertRaisesRegex(ExportCheckError, "not a link made by export_hf.py"):
-            export_hf.link_into(self.zip, self.staging / "odaq-collection.zip", "symlink")
-        self.assertEqual((self.staging / "odaq-collection.zip").read_bytes(), b"other zip")
+            export_hf.link_into(self.source, foreign, "hardlink")
+        self.assertEqual(foreign.read_bytes(), b"other file")
 
     def test_earlier_links_are_replaced(self):
         destination = self.staging / "odaq-collection"
@@ -389,32 +387,32 @@ class TestLinkInto(unittest.TestCase):
             export_hf.link_into(self.source, destination, first)
             export_hf.link_into(self.source, destination, second)
             self.assertEqual((destination / "sub" / "a.wav").read_bytes(), b"audio")
-            export_hf.link_into(self.zip, self.staging / "odaq-collection.zip", first)
-            export_hf.link_into(self.zip, self.staging / "odaq-collection.zip", second)
         self.assertEqual((self.source / "sub" / "a.wav").read_bytes(), b"audio")
-        self.assertEqual(self.zip.read_bytes(), b"zip")
+
+    def test_old_zip_link_is_refused(self):
+        (self.staging / "odaq-collection.zip").symlink_to(self.source)
+        with self.assertRaisesRegex(ExportCheckError, r"did not write: \['odaq-collection.zip'\]"):
+            export_hf.clear_staging(self.staging, self.source, check_only=True)
 
     def test_clear_staging(self):
         export_hf.link_into(self.source, self.staging / "odaq-collection", "hardlink")
-        export_hf.link_into(self.zip, self.staging / "odaq-collection.zip", "symlink")
         (self.staging / "data" / "pairs").mkdir(parents=True)
         (self.staging / "README.md").write_text("card")
-        export_hf.clear_staging(self.staging, self.source, self.zip)
+        export_hf.clear_staging(self.staging, self.source)
         self.assertFalse(self.staging.exists())
         self.assertEqual((self.source / "sub" / "a.wav").read_bytes(), b"audio")
-        self.assertEqual(self.zip.read_bytes(), b"zip")
 
     def test_clear_staging_refuses_unknown_files(self):
         (self.staging / "metadata.parquet").write_bytes(b"old")
         for check_only in (True, False):
             with self.assertRaisesRegex(ExportCheckError, "did not write"):
-                export_hf.clear_staging(self.staging, self.source, self.zip, check_only)
+                export_hf.clear_staging(self.staging, self.source, check_only)
         self.assertTrue((self.staging / "metadata.parquet").exists())
 
     def test_check_only_removes_nothing(self):
         export_hf.link_into(self.source, self.staging / "odaq-collection", "symlink")
         (self.staging / "README.md").write_text("card")
-        export_hf.clear_staging(self.staging, self.source, self.zip, check_only=True)
+        export_hf.clear_staging(self.staging, self.source, check_only=True)
         self.assertTrue((self.staging / "odaq-collection").is_symlink())
         self.assertTrue((self.staging / "README.md").exists())
 
@@ -422,7 +420,7 @@ class TestLinkInto(unittest.TestCase):
         (self.staging / "metadata.parquet").write_bytes(b"old")
         with mock.patch.object(export_hf, "build_files_table") as build_files_table:
             with self.assertRaisesRegex(ExportCheckError, "did not write"):
-                export_hf.export(self.source, self.staging, None, "symlink")
+                export_hf.export(self.source, self.staging, "symlink")
         build_files_table.assert_not_called()
         self.assertFalse(self.staging.with_name("staging.partial").exists())
 

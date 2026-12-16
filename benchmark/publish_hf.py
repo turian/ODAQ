@@ -33,8 +33,7 @@ from pathlib import Path
 from typing import Any
 
 import config
-from download_collection import ODAQ_COLLECTION
-from export_hf import CONFIGS, DATA_DIR, TREE_NAME, UPLOAD_CACHE, ZENODO_ZIP_MD5, ZIP_NAME
+from export_hf import CONFIGS, DATA_DIR, TREE_NAME, UPLOAD_CACHE, ZENODO_DOI
 
 # ---------------------------------------------------------------------------
 # Settings
@@ -60,11 +59,10 @@ class PublishCheckError(RuntimeError):
 class StagedFile:
     """A file of the staging folder and the checksums used to verify its upload."""
     path: str      # repository path (POSIX, relative to the staging folder)
-    kind: str      # "card", "table", "tree" or "zip"
+    kind: str      # "card", "table" or "tree"
     size: int
     sha256: str
     git_oid: str   # git blob SHA-1, which the Hub reports for files stored outside LFS/Xet
-    md5: str = ""  # only for the zip, to compare with Zenodo
 
 
 def _fail(problems: list[str], heading: str) -> None:
@@ -116,11 +114,9 @@ def list_staged(staging: Path) -> list[str]:
 
 
 def classify(path: str) -> str | None:
-    """Return the kind of a staged path ("card", "table", "tree", "zip") or None if unexpected."""
+    """Return the kind of a staged path ("card", "table", "tree") or None if unexpected."""
     if path == CARD_NAME:
         return "card"
-    if path == ZIP_NAME:
-        return "zip"
     if path.startswith(f"{TREE_NAME}/"):
         return "tree"
     match = SHARD_PATTERN.fullmatch(path)
@@ -129,25 +125,22 @@ def classify(path: str) -> str | None:
     return None
 
 
-def hash_file(path: Path, with_md5: bool = False) -> tuple[str, str, str]:
+def hash_file(path: Path) -> tuple[str, str]:
     """Hash a file in one pass.
 
     Args:
         path: File to hash.
-        with_md5: Also compute the MD5.
 
     Returns:
-        SHA-256, git blob SHA-1 and MD5 (empty unless with_md5) as hex strings.
+        SHA-256 and git blob SHA-1 as hex strings.
     """
-    sha256, md5 = hashlib.sha256(), hashlib.md5()
+    sha256 = hashlib.sha256()
     git = hashlib.sha1(f"blob {path.stat().st_size}\0".encode())
     with open(path, "rb") as handle:
         while chunk := handle.read(CHUNK_SIZE):
             sha256.update(chunk)
             git.update(chunk)
-            if with_md5:
-                md5.update(chunk)
-    return sha256.hexdigest(), git.hexdigest(), md5.hexdigest() if with_md5 else ""
+    return sha256.hexdigest(), git.hexdigest()
 
 
 def read_files_table(staging: Path) -> Any:
@@ -211,38 +204,32 @@ def check_shards(paths: list[str]) -> list[str]:
     return problems
 
 
-def plan_upload(staging: Path, manifest: Path | None = None, with_zip: bool = True) -> list[StagedFile]:
+def plan_upload(staging: Path, manifest: Path | None = None) -> list[StagedFile]:
     """Check a staging folder and hash every file it would upload.
 
     Args:
         staging: Staging folder written by export_hf.py.
         manifest: Optional manifest from download_collection.py to compare the tree with.
-        with_zip: Require the Zenodo zip (otherwise it must be absent).
 
     Returns:
         One StagedFile per file, sorted by path.
 
     Raises:
-        PublishCheckError: A file is unexpected, missing or differs from the files table,
-            the manifest or Zenodo's zip size and MD5.
+        PublishCheckError: A file is unexpected, missing or differs from the files table
+            or the manifest.
     """
     paths = list_staged(staging)
     problems = [f"{p}: unexpected file (not written by export_hf.py)" for p in paths if classify(p) is None]
     if CARD_NAME not in paths:
         problems.append(f"{CARD_NAME}: missing")
-    if with_zip and ZIP_NAME not in paths:
-        problems.append(f"{ZIP_NAME}: missing (pass --no-zip to publish without it)")
-    if not with_zip and ZIP_NAME in paths:
-        problems.append(f"{ZIP_NAME}: present although --no-zip was given")
     problems += check_shards(paths)
     _fail(problems, f"{staging} is not a complete staging folder")
 
     total = sum((staging / p).stat().st_size for p in paths)
     plan, done, start = [], 0, time.monotonic()
     for i, path in enumerate(paths, 1):
-        kind = classify(path)
-        sha256, git_oid, md5 = hash_file(staging / path, with_md5=kind == "zip")
-        plan.append(StagedFile(path, kind, (staging / path).stat().st_size, sha256, git_oid, md5))
+        sha256, git_oid = hash_file(staging / path)
+        plan.append(StagedFile(path, classify(path), (staging / path).stat().st_size, sha256, git_oid))
         done += plan[-1].size
         if i % 200 == 0 or i == len(paths):
             print(f"  hashed {i}/{len(paths)} files, {done / 1e9:.2f}/{total / 1e9:.2f} GB, "
@@ -253,10 +240,6 @@ def plan_upload(staging: Path, manifest: Path | None = None, with_zip: bool = Tr
     problems = compare_listing(tree, files_table, "staging folder", "files table")
     if manifest is not None:
         problems += compare_listing(_records(read_manifest(manifest)), files_table, "manifest", "files table")
-    for f in plan:
-        if f.kind == "zip" and (f.size, f.md5) != (ODAQ_COLLECTION.size, ZENODO_ZIP_MD5):
-            problems.append(f"{f.path}: size {f.size} MD5 {f.md5}, Zenodo has size "
-                            f"{ODAQ_COLLECTION.size} MD5 {ZENODO_ZIP_MD5}")
     _fail(problems, "the staging folder does not match its own records")
     return plan
 
@@ -266,14 +249,11 @@ def print_plan(plan: list[StagedFile]) -> None:
     for f in plan:
         print(f"  {f.size:>13,}  {f.sha256}  {f.path}")
     print()
-    for kind in ["card", "table", "tree", "zip"]:
+    for kind in ["card", "table", "tree"]:
         files = [f for f in plan if f.kind == kind]
         if files:
             print(f"  {kind:<5}  {len(files):>5} files  {sum(f.size for f in files):>15,} bytes")
     print(f"  total  {len(plan):>5} files  {sum(f.size for f in plan):>15,} bytes")
-    for f in plan:
-        if f.kind == "zip":
-            print(f"  {f.path}: MD5 {f.md5} matches Zenodo")
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +358,7 @@ def tag_commit(api: Any, repo_id: str, tag: str, commit: str) -> str:
                                     f"choose another tag")
         return f"tag {tag} already points to {commit}"
     api.create_tag(repo_id, tag=tag, revision=commit, repo_type=REPO_TYPE,
-                   tag_message=f"Verified upload of the staging folder ({ZIP_NAME} MD5 {ZENODO_ZIP_MD5})")
+                   tag_message=f"Verified upload of the staging folder (mirror of Zenodo {ZENODO_DOI})")
     return f"created tag {tag} at {commit}"
 
 
@@ -452,7 +432,6 @@ def main(argv: list[str] | None = None, api: Any = None) -> int:
                         help="staging folder written by export_hf.py (default: config.HF_STAGING_DIR)")
     parser.add_argument("--manifest", type=Path, default=None,
                         help="also compare the tree with this download_collection.py manifest")
-    parser.add_argument("--no-zip", action="store_true", help=f"publish without {ZIP_NAME}")
     parser.add_argument("--upload", action="store_true",
                         help="upload, verify and tag (without it, only list what would be uploaded)")
     parser.add_argument("--private", action="store_true", help="create the repository as private")
@@ -466,7 +445,7 @@ def main(argv: list[str] | None = None, api: Any = None) -> int:
     start = time.monotonic()
     try:
         print("\nChecking and hashing the staging folder...")
-        plan = plan_upload(staging, args.manifest, with_zip=not args.no_zip)
+        plan = plan_upload(staging, args.manifest)
         print("\nFiles to upload (size, SHA-256, path):")
         print_plan(plan)
         if args.manifest is not None:
