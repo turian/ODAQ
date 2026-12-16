@@ -73,13 +73,14 @@ configuration reads them. The card and the four Parquet configurations are new, 
   repository; `reference_file_name` and `target_file_name` hold the same paths as text.
   `mean_score` is the benchmark's pooled per-pair mean over all listeners (hidden references
   excluded), `num_ratings` its number of ratings, `reference_sample_rate` and
-  `target_sample_rate` come from the WAV headers, and `pair_id` is the target's path. `benchmark_subset` is the benchmark's subset name, e.g.
-  `2024-icassp + 2024-aes`. The reference audio is embedded once per pair, so it repeats.
+  `target_sample_rate` come from the WAV headers, and `pair_id` is the target's path.
+  `benchmark_subset` is the benchmark's subset name, e.g. `2024-icassp + 2024-aes`. The
+  reference audio is embedded once per pair, so it repeats.
 - **`ratings`**: one row per row of each `*_results.csv` (`source_csv`, `source_row`), hidden
   references included (their `pair_id` is empty). Where a session XML exists, each rating is joined
   to its XML `testFile`: `session_file`, `trial_seconds`, `reference_plays` and `plays` (parsed
-  to numbers), and the listener's `comment`, when there is one. For `2025-lanzendorfer`, `session_id` comes from the
-  original `eval_mushra.csv`.
+  to numbers), and the listener's `comment`, when there is one. For `2025-lanzendorfer`,
+  `session_id` comes from the original `eval_mushra.csv`.
 - **`sessions`**: `subset`, `session_file`, the XML root element (`MUSHRA` or `MUSHRA_Strict`), then
   every attribute of `<info>` and `<surveyResults>` as its own column, as text.
 - **`files`**: the manifest of `odaq-collection/`; for every WAV also `sample_rate`, `channels`,
@@ -121,7 +122,8 @@ Point `--root` at the folder you downloaded: if it does not exist, the helper do
 collection from Zenodo instead.
 
 To check each downloaded file against the SHA-256 recorded in the `files` configuration (run
-it in the `--local-dir`; files you did not download are skipped):
+it in the `--local-dir`; files you did not download are skipped). It needs Python 3.11 or newer
+(`hashlib.file_digest`) and `pip install pandas pyarrow huggingface_hub` for the `hf://` path:
 
 ```python
 import hashlib
@@ -266,7 +268,7 @@ times, survey answers such as age, and free-text comments.
   can differ:
   - The `2025-lanzendorfer` anchors are published at low sample rates: `low.wav` (condition
     `anchor35`) at 3,500 Hz and `mid.wav` (`anchor70`) at 7,000 Hz, with the same duration as
-    the 48 kHz reference to within one frame.
+    the 48 kHz reference to within one sample at the anchor's rate.
   - Four `proposed-addition` DE targets (`qPSM.wav` in `DE_DLG02_p2`, `DE_DLG05_p2`,
     `DE_DLG08_p2` and `DE_DLG09_p2`) are a few milliseconds (177 to 507 frames at 48 kHz)
     shorter than their reference.

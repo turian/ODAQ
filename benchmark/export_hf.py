@@ -34,6 +34,7 @@ Usage:
 
 import argparse
 import hashlib
+import os
 import re
 import shutil
 import sys
@@ -74,6 +75,8 @@ INT_COLUMNS = {"reference_sample_rate", "target_sample_rate", "sample_rate", "ch
                "session_id", "size"}
 FLOAT_COLUMNS = {"mean_score", "score", "trial_seconds"}
 BOOL_COLUMNS = {"is_anchor", "in_benchmark"}
+# Seconds between plain progress lines when tqdm is missing or the output is not a terminal.
+PROGRESS_SECONDS = 15
 # Resume metadata that huggingface_hub's upload_large_folder keeps in the uploaded folder
 # (publish_hf.py); it is never uploaded.
 UPLOAD_CACHE = ".cache"
@@ -190,6 +193,98 @@ def _tree_path(rel: str | Path) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Progress
+# ---------------------------------------------------------------------------
+
+def _amount(value: float, unit: str) -> str:
+    """Format an amount of work: bytes as GB, anything else as a count."""
+    return f"{value / 1e9:.2f} GB" if unit == "B" else f"{int(value):,} {unit}"
+
+
+def _terminal_width() -> int:
+    """Width of the terminal both stdout and stderr go to, or 0 if they don't both go to one."""
+    if not (sys.stdout.isatty() and sys.stderr.isatty()):
+        return 0
+    try:
+        return os.get_terminal_size(sys.stderr.fileno()).columns
+    except (OSError, ValueError):
+        return 0
+
+
+class Progress:
+    """Progress with rate and ETA for one long step.
+
+    In a terminal with tqdm installed, a tqdm bar; otherwise (tqdm missing, or the output
+    redirected to a log) one plain line every PROGRESS_SECONDS and a final line, so logs
+    stay readable. tqdm stays an optional dependency.
+    """
+
+    def __init__(self, desc: str, total: float, unit: str = "B") -> None:
+        """Start the progress display.
+
+        Args:
+            desc: What is being done, e.g. "hashing".
+            total: Total amount of work.
+            unit: "B" for bytes, otherwise the name of the counted items.
+        """
+        self.desc, self.total, self.unit = desc, total, unit
+        self.done, self.start = 0.0, time.monotonic()
+        self.last_line = self.start
+        self.bar = None
+        if _terminal_width() > 0:  # tqdm draws nothing on a terminal without a width
+            try:
+                from tqdm import tqdm
+            except ImportError:
+                pass
+            else:
+                self.bar = tqdm(total=total, desc=f"  {desc}", unit=unit, unit_scale=unit == "B",
+                                unit_divisor=1000, dynamic_ncols=True)
+
+    def update(self, amount: float) -> None:
+        """Record finished work, and print a plain line if one is due."""
+        self.done += amount
+        if self.bar is not None:
+            self.bar.update(amount)
+        elif time.monotonic() - self.last_line >= PROGRESS_SECONDS:
+            self._line()
+
+    def write(self, message: str) -> None:
+        """Print a message without breaking the bar."""
+        if self.bar is not None:
+            self.bar.write(message)
+        else:
+            print(message, flush=True)
+
+    def close(self) -> None:
+        """Finish the display with a final line."""
+        if self.bar is not None:
+            self.bar.close()
+        else:
+            self._line()
+
+    def _line(self) -> None:
+        now = time.monotonic()
+        elapsed, self.last_line = now - self.start, now
+        rate = self.done / elapsed if elapsed > 0 else 0.0
+        if self.done >= self.total:
+            eta = "done"
+        elif rate > 0:
+            eta = f"ETA {(self.total - self.done) / rate:.0f} s"
+        else:
+            eta = "ETA unknown"
+        per_second = f"{rate / 1e6:.0f} MB/s" if self.unit == "B" else f"{rate:.1f} {self.unit}/s"
+        percent = 100 * self.done / self.total if self.total else 100.0
+        print(f"  {self.desc}: {_amount(self.done, self.unit)} of {_amount(self.total, self.unit)} "
+              f"({percent:.0f}%), {elapsed:.0f} s, {per_second}, {eta}", flush=True)
+
+    def __enter__(self) -> "Progress":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+# ---------------------------------------------------------------------------
 # Files
 # ---------------------------------------------------------------------------
 
@@ -208,14 +303,15 @@ def build_files_table(collection: Path) -> pd.DataFrame:
     import soundfile as sf
 
     paths = sorted(p for p in collection.rglob("*") if p.is_file())
-    total = sum(p.stat().st_size for p in paths)
-    rows, done, start = [], 0, time.monotonic()
-    for i, path in enumerate(paths, 1):
+    rows = []
+    progress = Progress(f"hashing {len(paths):,} files", sum(p.stat().st_size for p in paths))
+    for path in paths:
         crc, sha = 0, hashlib.sha256()
         with open(path, "rb") as handle:
             while chunk := handle.read(1 << 22):
                 crc = zlib.crc32(chunk, crc)
                 sha.update(chunk)
+                progress.update(len(chunk))
         rel = path.relative_to(collection)
         size = path.stat().st_size
         row = {
@@ -233,11 +329,7 @@ def build_files_table(collection: Path) -> pd.DataFrame:
             row.update(sample_rate=info.samplerate, channels=info.channels, frames=info.frames,
                        encoding=f"{info.format}/{info.subtype}")
         rows.append(row)
-        done += size
-        if i % 200 == 0 or i == len(paths):
-            elapsed = time.monotonic() - start
-            print(f"  hashed {i}/{len(paths)} files, {done / 1e9:.2f}/{total / 1e9:.2f} GB, "
-                  f"{elapsed:.0f} s")
+    progress.close()
     return pd.DataFrame(rows, columns=FILES_COLUMNS).astype(
         {"sample_rate": "Int64", "channels": "Int64", "frames": "Int64"})
 
@@ -637,31 +729,48 @@ def check_counts(pairs: pd.DataFrame, ratings: pd.DataFrame, sessions: pd.DataFr
     return lines
 
 
-def check_pooled_means(pairs: pd.DataFrame, collection: Path) -> str:
+def pooled_mean_function(allow_copy: bool = False) -> tuple[Any, str]:
+    """Return evaluate.py's pooled per-pair mean function, and a name for the summary.
+
+    Args:
+        allow_copy: If evaluate.py can't be imported (it needs the benchmark environment,
+            e.g. rho_perfect), return a copy of the function instead of failing.
+
+    Returns:
+        The function, called as f(loaders, collection), and its name.
+    """
+    try:
+        from evaluate import _load_mean_subjective_scores
+        return _load_mean_subjective_scores, "evaluate._load_mean_subjective_scores"
+    except ImportError as error:
+        _check(allow_copy, f"cannot import evaluate.py ({error}), so mean_score can't be checked "
+                           f"against the benchmark's code; install the benchmark requirements, or "
+                           f"pass --allow-evaluate-copy to compare with a copy of its pooled mean")
+        print(f"  WARNING: cannot import evaluate.py ({error}); using a copy of its pooled mean")
+
+    def copy(loaders: list[ODAQSubsetLoader], root: Path) -> pd.DataFrame:
+        frames = [pd.read_csv(root / rel).assign(subset=loader.name)
+                  for loader in loaders for rel in loader.subjective_csvs()]
+        df = pd.concat(frames, ignore_index=True)
+        df = df[~df["condition"].isin(REF_CONDITIONS)]
+        return df.groupby(["subset", "item", "condition"])["score"].mean().reset_index(name="mean_score")
+
+    return copy, "a copy of evaluate._load_mean_subjective_scores"
+
+
+def check_pooled_means(pairs: pd.DataFrame, collection: Path,
+                       means: tuple[Any, str] | None = None) -> str:
     """Check mean_score against evaluate.py's pooled per-pair mean for every benchmark pair.
 
     Args:
         pairs: Pairs table with mean_score.
         collection: Collection root.
+        means: Output of pooled_mean_function (default: call it, failing without evaluate.py).
 
     Returns:
         A one-line result for the summary.
     """
-    try:
-        from evaluate import _load_mean_subjective_scores
-        source = "evaluate._load_mean_subjective_scores"
-    except ImportError as error:
-        # evaluate.py needs the benchmark environment (e.g. rho_perfect); replicate it.
-        print(f"  WARNING: cannot import evaluate.py ({error}); using a copy of its pooled mean")
-        source = "a copy of evaluate._load_mean_subjective_scores"
-
-        def _load_mean_subjective_scores(loaders: list[ODAQSubsetLoader], root: Path) -> pd.DataFrame:
-            frames = [pd.read_csv(root / rel).assign(subset=loader.name)
-                      for loader in loaders for rel in loader.subjective_csvs()]
-            df = pd.concat(frames, ignore_index=True)
-            df = df[~df["condition"].isin(REF_CONDITIONS)]
-            return df.groupby(["subset", "item", "condition"])["score"].mean().reset_index(name="mean_score")
-
+    _load_mean_subjective_scores, source = means or pooled_mean_function()
     loaders = [loader_class(collection) for loader_class in LOADER_REGISTRY.values()]
     expected = _load_mean_subjective_scores(loaders, collection)
     benchmark = pairs[pairs["in_benchmark"]]
@@ -676,15 +785,59 @@ def check_pooled_means(pairs: pd.DataFrame, collection: Path) -> str:
     return f"mean_score equals {source} exactly for all {len(merged)} benchmark pairs"
 
 
+def describe_durations(pairs: pd.DataFrame, files: pd.DataFrame) -> str:
+    """Describe the pairs whose reference and target durations differ by more than one frame.
+
+    A frame is one sample at the lower of the two sample rates. The files are kept as
+    published, so this only reports.
+
+    Args:
+        pairs: Pairs with reference_sample_rate and target_sample_rate.
+        files: Manifest with each WAV's sample_rate and frames.
+
+    Returns:
+        A one-line result for the summary.
+    """
+    headers = files.set_index("path")
+    seconds = (headers["frames"] / headers["sample_rate"]).astype(float)
+    longer = pd.Series(seconds[pairs["target_file_name"]].to_numpy()
+                       - seconds[pairs["reference_file_name"]].to_numpy(), index=pairs["pair_id"])
+    frame = 1 / pairs[["reference_sample_rate", "target_sample_rate"]].min(axis=1).to_numpy()
+    differ = longer[longer.abs().to_numpy() > frame]
+    line = f"pairs whose durations differ by more than a frame: {len(differ)}"
+    if len(differ):
+        line += (f", target minus reference {differ.min() * 1e3:+.1f} to {differ.max() * 1e3:+.1f} ms: "
+                 + ", ".join("/".join(p.split("/")[-2:]) for p in differ.index))
+    return line
+
+
 def check_columns(table: pd.DataFrame, allowed: list[str], name: str) -> None:
-    """Check a table's columns against its allowlist (order included for fixed tables)."""
+    """Check a table's columns against its allowlist (order included for fixed tables).
+
+    Args:
+        table: Table to be written.
+        allowed: Its allowlisted columns, in order.
+        name: Configuration name, for the message.
+
+    Returns:
+        None.
+    """
     columns = list(table.columns)
     _check(columns == [c for c in allowed if c in columns] and set(columns) <= set(allowed),
            f"{name}: columns {columns} are not in the allowlist {allowed}")
 
 
 def check_audio_paths(pairs: pd.DataFrame, files: pd.DataFrame, staging: Path) -> str:
-    """Check that every *_file_name exists in the staging folder and in the manifest."""
+    """Check that every *_file_name exists in the staging folder and in the manifest.
+
+    Args:
+        pairs: Pairs with staging-relative audio paths.
+        files: Manifest of the tree.
+        staging: Staging root.
+
+    Returns:
+        A one-line result for the summary.
+    """
     manifest = set(files["path"])
     paths = set(pairs["reference_file_name"]) | set(pairs["target_file_name"])
     missing = sorted(p for p in paths if not (staging / p).is_file())
@@ -901,6 +1054,7 @@ def write_pairs(pairs: pd.DataFrame, files: pd.DataFrame, staging: Path,
     schema = _arrow_schema(AUDIO_COLUMNS + list(pairs.columns))
     metadata_schema = pa.schema([schema.field(c) for c in pairs.columns])
     folder, paths = _clear_config(staging, "pairs"), []
+    progress = Progress(f"writing {len(shards)} pairs shards", float(row_bytes.sum()))
     for index, rows in enumerate(shards):
         path = folder / _shard_name(index, len(shards))
         with pq.ParquetWriter(path, schema, **_writer_options(schema)) as writer:
@@ -912,8 +1066,10 @@ def write_pairs(pairs: pd.DataFrame, files: pd.DataFrame, staging: Path,
                 for position, column in enumerate(AUDIO_COLUMNS):
                     table = table.add_column(position, schema.field(column), columns[column])
                 writer.write_table(table.replace_schema_metadata(schema.metadata))
+                progress.update(float(row_bytes[rows[start:start + PAIRS_ROW_GROUP_SIZE]].sum()))
         paths.append(path)
-        print(f"  wrote {path.name}: {len(rows)} pairs, {path.stat().st_size / 1e6:.0f} MB")
+        progress.write(f"  wrote {path.name}: {len(rows)} pairs, {path.stat().st_size / 1e6:.0f} MB")
+    progress.close()
     return paths
 
 
@@ -935,6 +1091,11 @@ def check_written(paths: dict[str, list[Path]], tables: dict[str, pd.DataFrame],
 
     hashes = files.set_index("path")["sha256"]
     lines = []
+    sizes = files.set_index("path")["size"]
+    audio_bytes = 0.0
+    if "pairs" in paths:
+        audio_bytes = float(sum(sizes[tables["pairs"][f"{c}_file_name"]].sum() for c in AUDIO_COLUMNS))
+    progress = Progress("re-reading embedded audio", audio_bytes)
     for name, written in paths.items():
         rows, size, groups = 0, 0, 0
         expected = [*AUDIO_COLUMNS, *tables[name].columns] if name == "pairs" else list(tables[name].columns)
@@ -954,10 +1115,12 @@ def check_written(paths: dict[str, list[Path]], tables: dict[str, pd.DataFrame],
                         digest = hashlib.sha256(cell["bytes"]).hexdigest()
                         _check(digest == hashes[cell["path"]],
                                f"{path.name}: embedded {cell['path']} differs from the file")
+                        progress.update(len(cell["bytes"]))
         _check(rows == len(tables[name]), f"{name}: wrote {rows} rows, expected {len(tables[name])}")
         detail = "; every embedded WAV matches its SHA-256" if name == "pairs" else ""
         lines.append(f"{DATA_DIR}/{name}: {rows:,} rows in {len(written)} file(s), {groups} row groups, "
                      f"{size:,} bytes{detail}")
+    progress.close()
     return lines
 
 
@@ -1049,7 +1212,8 @@ def clear_staging(folder: Path, collection: Path, check_only: bool = False) -> N
     folder.rmdir()
 
 
-def export(collection: Path, staging: Path, link: str, shard_bytes: int = PAIRS_SHARD_BYTES) -> list[str]:
+def export(collection: Path, staging: Path, link: str, shard_bytes: int = PAIRS_SHARD_BYTES,
+           allow_evaluate_copy: bool = False) -> list[str]:
     """Build, check and write the staging folder.
 
     Args:
@@ -1057,6 +1221,7 @@ def export(collection: Path, staging: Path, link: str, shard_bytes: int = PAIRS_
         staging: Staging folder to create or update.
         link: "symlink" or "hardlink".
         shard_bytes: Embedded audio per `pairs` shard.
+        allow_evaluate_copy: Passed to pooled_mean_function as allow_copy.
 
     Returns:
         Summary lines.
@@ -1067,42 +1232,39 @@ def export(collection: Path, staging: Path, link: str, shard_bytes: int = PAIRS_
     # Refuse early, before hours of hashing and gigabytes of writing, if either can't be replaced.
     for folder in (staging, build):
         clear_staging(folder, collection, check_only=True)
-    summary = []
-    print("\n[1/5] Hashing files...")
+    # Fail before minutes of hashing and writing if the mean check can't run.
+    means = pooled_mean_function(allow_evaluate_copy)
+    summary, start = [], time.monotonic()
+
+    def step(number: int, text: str) -> None:
+        print(f"\n[{number}/5] {text} ({time.monotonic() - start:.0f} s elapsed)", flush=True)
+
+    step(1, "Hashing files...")
     files = build_files_table(collection)
 
-    print("\n[2/5] Reading sessions and ratings...")
+    step(2, "Reading sessions and ratings...")
     sessions, test_files = load_sessions(collection)
     ratings = load_ratings(collection, test_files)
     csv_rows = count_csv_rows(collection)
 
-    print("\n[3/5] Building pairs...")
+    step(3, "Building pairs...")
     pairs = load_pairs(collection)
     pairs, ratings = attach_ratings(pairs, ratings)
 
-    print(f"\n[4/5] Staging into {build}...")
+    step(4, f"Staging into {build} and checking...")
     clear_staging(build, collection)
     build.mkdir(parents=True)
     link_into(collection, build / TREE_NAME, link)
-    pairs = attach_sample_rates(pairs, files)
     summary.append(check_audio_paths(pairs, files, build))
+    pairs = attach_sample_rates(pairs, files)
     summary.extend(check_counts(pairs, ratings, sessions, files, csv_rows))
-    summary.append(check_pooled_means(pairs, collection))
+    summary.append(check_pooled_means(pairs, collection, means))
     for column in ("reference_sample_rate", "target_sample_rate"):
         summary.append(f"pairs {column}: " + ", ".join(
             f"{rate} Hz x {n}" for rate, n in pairs[column].value_counts().sort_index().items()))
     summary.append(f"pairs with different reference and target rates: "
                    f"{int((pairs['reference_sample_rate'] != pairs['target_sample_rate']).sum())}")
-    # Durations differing by more than one frame at the lower of the two rates.
-    headers = files.set_index("path")
-    seconds = (headers["frames"] / headers["sample_rate"]).astype(float)
-    shorter = pd.Series(seconds[pairs["reference_file_name"]].to_numpy()
-                        - seconds[pairs["target_file_name"]].to_numpy(), index=pairs["pair_id"])
-    frame = 1 / pairs[["reference_sample_rate", "target_sample_rate"]].min(axis=1).to_numpy()
-    differ = shorter[shorter.abs().to_numpy() > frame]
-    summary.append(f"pairs whose durations differ by more than a frame: {len(differ)}" + (
-        f", target shorter by {differ.min() * 1e3:.1f} to {differ.max() * 1e3:.1f} ms: "
-        + ", ".join("/".join(p.split("/")[-2:]) for p in differ.index) if len(differ) else ""))
+    summary.append(describe_durations(pairs, files))
     wavs = files[files["encoding"].notna()]
     summary.append("WAV encodings in the tree: " + ", ".join(
         f"{encoding} {rate} Hz x {n}" for (encoding, rate), n
@@ -1119,7 +1281,7 @@ def export(collection: Path, staging: Path, link: str, shard_bytes: int = PAIRS_
         check_columns(tables[name], allowed, name)
     summary.append("columns: all tables within their allowlists")
 
-    print("\n[5/5] Writing tables and card...")
+    step(5, "Writing tables and card...")
     import pyarrow as pa
 
     paths = {"pairs": write_pairs(tables["pairs"], files, build, shard_bytes)}
@@ -1144,6 +1306,11 @@ def export(collection: Path, staging: Path, link: str, shard_bytes: int = PAIRS_
 # ---------------------------------------------------------------------------
 
 def _main() -> None:
+    """Run the command line interface; exit with an error message on any failed check.
+
+    Returns:
+        None.
+    """
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0].strip(),
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--collection", type=Path, default=config.COLLECTION_ROOT,
@@ -1154,6 +1321,9 @@ def _main() -> None:
                         help="how to place the collection in the staging folder")
     parser.add_argument("--shard-mb", type=float, default=PAIRS_SHARD_BYTES / 1e6,
                         help="embedded audio per pairs shard in MB (default: %(default).0f)")
+    parser.add_argument("--allow-evaluate-copy", action="store_true",
+                        help="if evaluate.py can't be imported, check mean_score against a copy of "
+                             "its pooled mean instead of failing")
     args = parser.parse_args()
 
     collection = args.collection.resolve()
@@ -1168,7 +1338,8 @@ def _main() -> None:
     print(f"Staging    : {staging} ({args.link})")
     start = time.monotonic()
     try:
-        summary = export(collection, staging, args.link, int(args.shard_mb * 1e6))
+        summary = export(collection, staging, args.link, int(args.shard_mb * 1e6),
+                         args.allow_evaluate_copy)
     except ExportCheckError as error:
         sys.exit(f"\nCHECK FAILED: {error}")
     print(f"\nSUMMARY ({time.monotonic() - start:.0f} s)")
