@@ -73,8 +73,11 @@ INT_COLUMNS = {"reference_sample_rate", "target_sample_rate", "sample_rate", "ch
                "session_id", "size"}
 FLOAT_COLUMNS = {"mean_score", "score", "trial_seconds"}
 BOOL_COLUMNS = {"is_anchor", "in_benchmark"}
+# Resume metadata that huggingface_hub's upload_large_folder keeps in the uploaded folder
+# (publish_hf.py); it is never uploaded.
+UPLOAD_CACHE = ".cache"
 # Everything a staging folder may hold; an earlier staging folder with anything else is left alone.
-STAGED_NAMES = {"README.md", DATA_DIR, TREE_NAME, ZIP_NAME}
+STAGED_NAMES = {"README.md", DATA_DIR, TREE_NAME, ZIP_NAME, UPLOAD_CACHE}
 
 # Results CSV -> folder holding its listening-test session XMLs.
 SESSION_DIRS = {
@@ -1062,10 +1065,16 @@ def clear_staging(folder: Path, collection: Path, zip_path: Path | None,
                         f"choose a new staging folder")
     remove_link(folder / TREE_NAME, collection, check_only)
     remove_link(folder / ZIP_NAME, zip_path, check_only)
+    cache = folder / UPLOAD_CACHE
+    _check(not (cache.exists() or cache.is_symlink())
+           or (cache.is_dir() and not cache.is_symlink()
+               and [p.name for p in cache.iterdir()] == ["huggingface"]),
+           f"{cache} holds more than huggingface_hub's upload metadata; move it away")
     if check_only:
         return
-    if (folder / DATA_DIR).is_dir() and not (folder / DATA_DIR).is_symlink():
-        shutil.rmtree(folder / DATA_DIR)
+    for name in [DATA_DIR, UPLOAD_CACHE]:
+        if (folder / name).is_dir() and not (folder / name).is_symlink():
+            shutil.rmtree(folder / name)
     for name in ["README.md", DATA_DIR]:
         if (folder / name).is_symlink() or (folder / name).is_file():
             (folder / name).unlink()

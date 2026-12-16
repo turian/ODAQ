@@ -173,7 +173,26 @@ The script checks that every rating joins its session XML one-to-one with the sa
 that the table sizes match the Zenodo record, that each pair's `mean_score` equals the
 pooled mean `evaluate.py` uses, and that every embedded WAV matches its file's SHA-256; it
 stops at the first failed check. It writes only the local folder; uploading it is a
-separate step. Its tests run with `python -m unittest discover -s tests`.
+separate step (6). Its tests run with `python -m unittest discover -s tests`.
+
+### 6. Publish the Mirror (optional)
+
+[publish_hf.py](publish_hf.py) uploads a staging folder to a Hugging Face dataset repository.
+Stage with `--link hardlink` first, since `huggingface_hub` skips symlinked folders. Without
+`--upload` it is a dry run that lists every file with its size and SHA-256:
+
+```bash
+python export_hf.py --zip /path/to/odaq-collection.zip --staging /path/to/hf-staging --link hardlink
+python publish_hf.py --staging /path/to/hf-staging --repo-id USER/ODAQ-Collection
+python publish_hf.py --staging /path/to/hf-staging --repo-id USER/ODAQ-Collection --upload --tag zenodo-23425817
+```
+
+Before uploading, it checks that the folder holds only what `export_hf.py` writes, that the
+tree matches the folder's own `files` table (and a `download_collection.py --manifest`, if
+given with `--manifest`), and that the zip matches Zenodo's size and MD5. The upload is split
+into several commits and resumes when run again; nothing on the Hub is deleted. Afterwards
+every remote file's size and checksum is compared with the local one, and the commit is tagged
+only if all match. Credentials come from `huggingface_hub` (`hf auth login` or `HF_TOKEN`).
 
 
 ## How Results Are Reported
