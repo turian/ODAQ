@@ -51,3 +51,9 @@ ACTIVE_SUBSETS = [
 # ---------------------------------------------------------------------------
 # Metric score caches (one CSV per metric) are written to SCORES_DIR.
 SCORES_DIR = Path(__file__).resolve().parent / "scores"
+
+# ---------------------------------------------------------------------------
+# Hugging Face mirror
+# ---------------------------------------------------------------------------
+# export_hf.py writes the mirror's card, tables and links to the collection here.
+HF_STAGING_DIR = Path("./hf-staging")
