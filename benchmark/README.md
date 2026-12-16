@@ -16,6 +16,21 @@ metrics or subsets. The result is an interactive page showing how well objective
 First, download the ODAQ collection from [Zenodo](https://doi.org/10.5281/zenodo.23425817)
 and unpack it, so that you have the `odaq-collection` directory on your machine.
 
+Alternatively, run the download helper from this `benchmark/` folder. It downloads the
+same zip from Zenodo, resumes an interrupted download, retries when the server asks it
+to wait, checks the publisher's MD5 and the zip's CRCs, and unpacks it to `COLLECTION_ROOT`
+from step 2 (by default `./odaq-collection`):
+
+```bash
+python download_collection.py --check
+```
+
+`--check` also confirms that every subset's target and reference WAV files exist and
+match in sample rate, channels and length (688 pairs from 784 WAV files). An existing
+zip or unpacked folder is verified and reused without network access. To download
+from a mirror of the same zip, pass `--url <mirror URL>`; the MD5 check is the same.
+Once the folder is unpacked, `odaq-collection.zip` can be deleted.
+
 ### 2. Configure the Collection Path
 
 Edit [config.py](config.py) and set the `COLLECTION_ROOT` variable to point to your `odaq-collection` folder:
