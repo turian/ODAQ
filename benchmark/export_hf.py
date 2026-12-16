@@ -68,7 +68,8 @@ AUDIO_COLUMNS = ["reference", "target"]
 PAIRS_SHARD_BYTES = 300_000_000
 PAIRS_ROW_GROUP_SIZE = 10
 # Parquet column types; every other column is a string.
-INT_COLUMNS = {"sample_rate", "num_ratings", "source_row", "reference_plays", "plays",
+INT_COLUMNS = {"reference_sample_rate", "target_sample_rate", "sample_rate", "channels", "frames",
+               "num_ratings", "source_row", "reference_plays", "plays",
                "session_id", "size"}
 FLOAT_COLUMNS = {"mean_score", "score", "trial_seconds"}
 BOOL_COLUMNS = {"is_anchor", "in_benchmark"}
@@ -135,14 +136,15 @@ CSV_COLUMNS = {"score", "method", "condition", "process", "item", "subject", "da
 PAIRS_COLUMNS = [
     "reference_file_name", "target_file_name", "pair_id", "subset", "benchmark_subset",
     "experiment", "item", "condition", "process", "method_group", "is_anchor", "in_benchmark",
-    "sample_rate", "num_ratings", "mean_score",
+    "reference_sample_rate", "target_sample_rate", "num_ratings", "mean_score",
 ]
 RATINGS_COLUMNS = [
     "subset", "source_csv", "source_row", "subject", "item", "condition", "process", "method",
     "dataset_type", "score", "pair_id", "session_file", "trial_seconds", "reference_plays",
     "plays", "comment", "session_id",
 ]
-FILES_COLUMNS = ["path", "subset", "size", "crc32", "sha256"]
+FILES_COLUMNS = ["path", "subset", "size", "crc32", "sha256", "sample_rate", "channels", "frames",
+                 "encoding"]
 SESSIONS_FIXED_COLUMNS = ["subset", "session_file", "xml_root"]
 # XML element -> attributes copied verbatim (session level) or joined into ratings (trial level).
 SESSION_ELEMENTS = {
@@ -189,8 +191,12 @@ def build_files_table(collection: Path) -> pd.DataFrame:
 
     Returns:
         One row per file: path, subset (top-level folder, empty for root files),
-        size, CRC-32 (as in the zip) and SHA-256.
+        size, CRC-32 (as in the zip) and SHA-256, plus for WAV files the header's
+        sample rate, channels, frames and encoding (soundfile's format/subtype,
+        e.g. "WAVEX/PCM_24").
     """
+    import soundfile as sf
+
     paths = sorted(p for p in collection.rglob("*") if p.is_file())
     total = sum(p.stat().st_size for p in paths)
     rows, done, start = [], 0, time.monotonic()
@@ -202,19 +208,28 @@ def build_files_table(collection: Path) -> pd.DataFrame:
                 sha.update(chunk)
         rel = path.relative_to(collection)
         size = path.stat().st_size
-        rows.append({
+        row = {
             "path": _tree_path(rel),
             "subset": rel.parts[0] if len(rel.parts) > 1 else None,
             "size": size,
             "crc32": f"{crc:08x}",
             "sha256": sha.hexdigest(),
-        })
+        }
+        if path.suffix.lower() == ".wav":
+            try:
+                info = sf.info(str(path))
+            except RuntimeError as error:
+                raise ExportCheckError(f"{rel}: unreadable WAV header ({error})") from None
+            row.update(sample_rate=info.samplerate, channels=info.channels, frames=info.frames,
+                       encoding=f"{info.format}/{info.subtype}")
+        rows.append(row)
         done += size
         if i % 200 == 0 or i == len(paths):
             elapsed = time.monotonic() - start
             print(f"  hashed {i}/{len(paths)} files, {done / 1e9:.2f}/{total / 1e9:.2f} GB, "
                   f"{elapsed:.0f} s")
-    return pd.DataFrame(rows, columns=FILES_COLUMNS)
+    return pd.DataFrame(rows, columns=FILES_COLUMNS).astype(
+        {"sample_rate": "Int64", "channels": "Int64", "frames": "Int64"})
 
 
 def check_zip(zip_path: Path, files: pd.DataFrame) -> str:
@@ -571,30 +586,24 @@ def attach_ratings(pairs: pd.DataFrame, ratings: pd.DataFrame) -> tuple[pd.DataF
     return pairs, ratings
 
 
-def attach_sample_rates(pairs: pd.DataFrame, staging: Path) -> pd.DataFrame:
-    """Add each pair's sample rate, read from the WAV headers.
+def attach_sample_rates(pairs: pd.DataFrame, files: pd.DataFrame) -> pd.DataFrame:
+    """Add the reference's and the target's sample rate, from the manifest's WAV headers.
+
+    They can differ: the files are kept as published, and the benchmark's metrics
+    resample or trim per metric.
 
     Args:
         pairs: Pairs with staging-relative audio paths.
-        staging: Staging root.
+        files: Manifest with each WAV's sample_rate.
 
     Returns:
-        The pairs with sample_rate; reference and target must agree.
+        The pairs with reference_sample_rate and target_sample_rate.
     """
-    import soundfile as sf
-
-    rates: dict[str, int] = {}
-
-    def rate(rel: str) -> int:
-        if rel not in rates:
-            rates[rel] = sf.info(str(staging / rel)).samplerate
-        return rates[rel]
-
-    target_rates = [rate(p) for p in pairs["target_file_name"]]
-    reference_rates = [rate(p) for p in pairs["reference_file_name"]]
-    differ = [p for p, t, r in zip(pairs["pair_id"], target_rates, reference_rates) if t != r]
-    _check(not differ, f"{len(differ)} pairs mix sample rates, e.g. {differ[:3]}")
-    return pairs.assign(sample_rate=target_rates)
+    rates = files.set_index("path")["sample_rate"]
+    return pairs.assign(
+        reference_sample_rate=rates[pairs["reference_file_name"]].astype("int64").to_numpy(),
+        target_sample_rate=rates[pairs["target_file_name"]].astype("int64").to_numpy(),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1005,7 +1014,14 @@ def render_card(collection: Path, tables: dict[str, pd.DataFrame]) -> str:
     )
     pairs, files = tables["pairs"], tables["files"]
     rows = [f"| `{name}` | `{DATA_DIR}/{name}/` | {len(table):,} |" for name, table in tables.items()]
+    wavs = files[files["encoding"].notna()]
+    in_pairs = set(pairs["reference_file_name"]) | set(pairs["target_file_name"])
+    formats = ["| Encoding (soundfile) | Sample rate | WAV files | Used by `pairs` |", "|---|---|---|---|"]
+    for (encoding, rate), group in wavs.groupby(["encoding", "sample_rate"]):
+        formats.append(f"| `{encoding}` | {int(rate):,} Hz | {len(group):,} | "
+                       f"{int(group['path'].isin(in_pairs).sum()):,} |")
     values = {
+        "audio_formats": "\n".join(formats),
         "size_category": _size_category(max(len(table) for table in tables.values())),
         "table_rows": "\n".join(rows),
         "num_pairs": f"{len(pairs):,}",
@@ -1097,12 +1113,29 @@ def export(collection: Path, staging: Path, zip_path: Path | None, link: str,
     link_into(collection, build / TREE_NAME, link)
     if zip_path is not None:
         link_into(zip_path, build / ZIP_NAME, link)
-    pairs = attach_sample_rates(pairs, build)
+    pairs = attach_sample_rates(pairs, files)
     summary.append(check_audio_paths(pairs, files, build))
     summary.extend(check_counts(pairs, ratings, sessions, files, csv_rows))
     summary.append(check_pooled_means(pairs, collection))
-    summary.append("sample rates: " + ", ".join(
-        f"{rate} Hz x {n}" for rate, n in pairs["sample_rate"].value_counts().items()))
+    for column in ("reference_sample_rate", "target_sample_rate"):
+        summary.append(f"pairs {column}: " + ", ".join(
+            f"{rate} Hz x {n}" for rate, n in pairs[column].value_counts().sort_index().items()))
+    summary.append(f"pairs with different reference and target rates: "
+                   f"{int((pairs['reference_sample_rate'] != pairs['target_sample_rate']).sum())}")
+    # Durations differing by more than one frame at the lower of the two rates.
+    headers = files.set_index("path")
+    seconds = (headers["frames"] / headers["sample_rate"]).astype(float)
+    shorter = pd.Series(seconds[pairs["reference_file_name"]].to_numpy()
+                        - seconds[pairs["target_file_name"]].to_numpy(), index=pairs["pair_id"])
+    frame = 1 / pairs[["reference_sample_rate", "target_sample_rate"]].min(axis=1).to_numpy()
+    differ = shorter[shorter.abs().to_numpy() > frame]
+    summary.append(f"pairs whose durations differ by more than a frame: {len(differ)}" + (
+        f", target shorter by {differ.min() * 1e3:.1f} to {differ.max() * 1e3:.1f} ms: "
+        + ", ".join("/".join(p.split("/")[-2:]) for p in differ.index) if len(differ) else ""))
+    wavs = files[files["encoding"].notna()]
+    summary.append("WAV encodings in the tree: " + ", ".join(
+        f"{encoding} {rate} Hz x {n}" for (encoding, rate), n
+        in wavs.groupby(["encoding", "sample_rate"]).size().items()))
 
     tables = {
         "pairs": pairs[PAIRS_COLUMNS],
