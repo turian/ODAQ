@@ -24,6 +24,7 @@ import email.utils
 import hashlib
 import http.client
 import os
+import re
 import shutil
 import stat
 import sys
@@ -82,7 +83,10 @@ CHUNK_SIZE = 1 << 20      # bytes per read and hash update
 TIMEOUT = 60              # seconds without data before a request fails
 MAX_WAIT = 600            # cap on a server's Retry-After, in seconds
 IGNORED_NAMES = {".DS_Store"}  # files the OS may add to an unpacked folder
-URL_SCHEMES = ("http", "https", "file")
+URL_SCHEMES = ("http", "https", "file")  # ftp:// is refused: it cannot resume a download
+# Errors that make a file:// source unusable for good; others (EIO, ESTALE on a flaky
+# network mount) are retried like a dropped connection.
+LOCAL_FATAL = (FileNotFoundError, PermissionError, IsADirectoryError, NotADirectoryError)
 
 
 class CollectionError(Exception):
@@ -263,8 +267,9 @@ def download(url: str, part: Path, size: int, retries: int = 8, backoff: float =
                 raise CollectionError(f"{url} answered HTTP {error.code} {error.reason}") from error
             reason, wait = f"HTTP {error.code}", _retry_after(error.headers)
         except (OSError, http.client.HTTPException) as error:
-            if scheme == "file":  # a local file that cannot be read will not appear by waiting
-                raise CollectionError(f"Cannot read {url}: {error}") from error
+            reason = error.reason if isinstance(error, urllib.error.URLError) else error
+            if scheme == "file" and isinstance(reason, LOCAL_FATAL):  # waiting will not help
+                raise CollectionError(f"Cannot read {url}: {reason}") from error
             reason, wait = f"{type(error).__name__}: {error}", None
         # Progress is a longer partial file than ever before, or data after a 206.
         # Known limits, left as they are: `best` is not lowered when the partial file
@@ -373,6 +378,28 @@ def _unpack_prefix(root: Path) -> str:
     return f".{root.name}-unpack-"
 
 
+def _unpack_leftovers(root: Path) -> list[Path]:
+    """Return the temporary folders of `extract` beside `root`.
+
+    They are named by `tempfile.mkdtemp`: the prefix and 8 random characters. The
+    exact match keeps out the folders of a sibling root named `<root>-unpack-x`.
+    """
+    if not root.parent.is_dir():
+        return []
+    name = re.compile(re.escape(_unpack_prefix(root)) + r"[a-z0-9_]{8}")
+    return sorted(p for p in root.parent.iterdir()
+                  if name.fullmatch(p.name) and p.is_dir() and not p.is_symlink())
+
+
+def _folder_id(path: Path) -> tuple[int, int] | None:
+    """Return the device and inode of a folder, which change when another folder is renamed in."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
+
+
 @contextmanager
 def _unpack_lock(root: Path, wait: bool = True) -> Iterator[bool | None]:
     """Hold an exclusive lock on `.<root>-unpack.lock` beside `root`.
@@ -406,7 +433,7 @@ def _unpack_lock(root: Path, wait: bool = True) -> Iterator[bool | None]:
             except BlockingIOError:
                 held = False
                 if wait:
-                    print("Waiting for another run to finish unpacking...")
+                    print("Waiting for another run to finish unpacking...", file=sys.stderr)
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     held = True
         except OSError:  # BlockingIOError is handled above; this is "not supported"
@@ -428,28 +455,30 @@ def recover_interrupted(root: Path) -> None:
 
     `extract` works in hidden `.<root>-unpack-*` folders beside `root` and holds the
     unpack lock while it does. If such a folder exists and the lock is free, the run
-    that made it is gone. If `root` is missing too, that run was killed between
-    moving the previous `root` aside and renaming the new one into place, so the
-    previous folder is moved back. The leftover folders are then deleted. If another
+    that made it is gone. If `root` is missing too and the folder has no `done`
+    marker, that run was killed between moving the previous `root` aside and
+    renaming the new one into place, so the previous folder is moved back. (With the
+    marker, the swap had finished and `root` was removed later, on purpose; the old
+    folder is not brought back.) The leftover folders are then deleted. If another
     run holds the lock, or file locks are not available, nothing is touched.
 
     Args:
         root: Unpacked collection folder.
     """
-    pattern = _unpack_prefix(root) + "*"
-    if not root.parent.is_dir() or not any(root.parent.glob(pattern)):
+    if not _unpack_leftovers(root):
         return
     with _unpack_lock(root, wait=False) as held:
         if not held:
-            why = ("another run is unpacking" if held is False
-                   else "file locks are not available here")
-            print(f"  Leaving {root.parent / pattern} alone: {why}")
+            pattern = root.parent / (_unpack_prefix(root) + "*")
+            why = ("another run is unpacking" if held is False else
+                   "file locks are not available here, so a running unpack cannot be told "
+                   "apart from a killed one; once no other run is unpacking, remove them by hand")
+            print(f"  Leaving {pattern} alone: {why}")
             return
-        for tmp in sorted(root.parent.glob(pattern)):
-            if not tmp.is_dir() or tmp.is_symlink():
-                continue
+        for tmp in _unpack_leftovers(root):
             previous = tmp / "previous"
-            if previous.is_dir() and not (root.exists() or root.is_symlink()):
+            if (previous.is_dir() and not (tmp / "done").exists()
+                    and not (root.exists() or root.is_symlink())):
                 print(f"Restoring {root} from {previous}, left aside by an interrupted unpack")
                 os.rename(previous, root)
             try:
@@ -466,7 +495,8 @@ def extract(zip_path: Path, root: Path, archive: Archive) -> None:
     Runs the zip's CRC test and `check_members` first, unpacks into a temporary
     folder beside `root` while holding the unpack lock, verifies the unpacked tree
     (`verify_folder`), then renames it into place. An existing `root` is replaced
-    only after the new folder is complete and verified.
+    only after the new folder is complete and verified. If another run unpacked
+    `root` while this one waited for the lock, and it verifies, it is kept as is.
 
     Args:
         zip_path: Verified zip.
@@ -478,7 +508,17 @@ def extract(zip_path: Path, root: Path, archive: Archive) -> None:
             unpacks to a tree that does not match the published collection.
     """
     root.parent.mkdir(parents=True, exist_ok=True)
+    before = _folder_id(root)
     with zipfile.ZipFile(zip_path) as zf, _unpack_lock(root):
+        if _folder_id(root) not in (None, before):  # another run renamed a new root in
+            try:
+                count, total = verify_folder(root, archive, zip_path, report=False)
+            except CollectionError:
+                pass  # not a good folder: unpack as planned
+            else:
+                print(f"Another run has just unpacked {root}; keeping it\n"
+                      f"Verified {root}: {count:,} files, {total:,} bytes")
+                return
         check_members(zf, archive.top_dir)
         print(f"Testing CRCs of {len(zf.infolist())} zip entries...")
         bad = zf.testzip()
@@ -499,6 +539,7 @@ def extract(zip_path: Path, root: Path, archive: Archive) -> None:
                 if root.exists():
                     os.rename(root, old)
                 os.rename(tmp / archive.top_dir, root)
+                (tmp / "done").touch()  # tells recovery the swap finished
             except BaseException:  # put the previous folder back, even on Ctrl-C
                 if old.exists() and not root.exists():
                     os.rename(old, root)
@@ -522,7 +563,7 @@ def _zip_entries(zip_path: Path, archive: Archive) -> dict[str, int] | None:
     try:
         with zipfile.ZipFile(zip_path) as zf:
             entries = {i.filename: i.file_size for i in zf.infolist() if not i.is_dir()}
-    except (zipfile.BadZipFile, OSError):
+    except (zipfile.BadZipFile, OSError, ValueError, EOFError):  # e.g. a name that is not UTF-8
         entries = None
     if (entries is None or len(entries) != archive.file_count
             or sum(entries.values()) != archive.total_bytes):
@@ -730,6 +771,9 @@ def write_manifest(root: Path, out: Path, archive: Archive, zip_path: Path | Non
         CollectionError: The zip's MD5 or file list differs, or a file's CRC-32 differs from the zip's.
     """
     zip_crcs, zip_md5 = {}, ""
+    if zip_path is not None and zip_path.exists() and not zip_path.is_file():
+        raise CollectionError(f"cannot write the manifest: {zip_path} is not a file; pass --zip "
+                              f"with the path of Zenodo's zip")
     if zip_path is not None and zip_path.exists():
         zip_md5 = _md5(zip_path)
         if zip_md5 != archive.md5:

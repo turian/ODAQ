@@ -411,10 +411,10 @@ class OfflineTests(_Case):
     def test_killed_unpack_is_recovered(self):
         self.assertEqual(self.run_main(), 0)
         # As if SIGKILLed after moving the old folder aside, and with a half-written new one.
-        tmp = self.dir / ".odaq-collection-unpack-killed"
+        tmp = self.dir / ".odaq-collection-unpack-killed00"
         (tmp / "odaq-collection").mkdir(parents=True)
         os.rename(self.root, tmp / "previous")
-        stale = self.dir / ".odaq-collection-unpack-stale"
+        stale = self.dir / ".odaq-collection-unpack-stale000"
         stale.mkdir()
         self.assertEqual(self.run_main(), 0, self.stderr)
         self.assertEqual(self.listing(),
@@ -423,7 +423,7 @@ class OfflineTests(_Case):
 
     def test_live_unpack_survives_a_concurrent_run(self):
         self.assertEqual(self.run_main(), 0)
-        live = self.dir / ".odaq-collection-unpack-live"
+        live = self.dir / ".odaq-collection-unpack-live0000"
         (live / "odaq-collection").mkdir(parents=True)
         with dc._unpack_lock(self.root) as held:  # as if another process were unpacking
             self.assertTrue(held)
@@ -449,7 +449,7 @@ class OfflineTests(_Case):
 
     def test_file_system_without_flock_still_unpacks(self):
         self.assertEqual(self.run_main(), 0)
-        leftover = self.dir / ".odaq-collection-unpack-old"
+        leftover = self.dir / ".odaq-collection-unpack-old00000"
         leftover.mkdir()
         unsupported = OSError(errno.ENOTSUP, "Operation not supported")
         with mock.patch.object(dc.fcntl, "flock", side_effect=unsupported):
@@ -461,7 +461,7 @@ class OfflineTests(_Case):
     def test_read_only_parent_with_leftover_still_verifies(self):
         self.assertEqual(self.run_main(), 0)
         (self.dir / ".odaq-collection-unpack.lock").unlink()
-        leftover = self.dir / ".odaq-collection-unpack-old"
+        leftover = self.dir / ".odaq-collection-unpack-old00000"
         leftover.mkdir()
         self.dir.chmod(0o555)
         self.addCleanup(self.dir.chmod, 0o755)
@@ -473,24 +473,93 @@ class OfflineTests(_Case):
     def test_unpack_waits_for_another_run(self):
         self.assertEqual(self.run_main(), 0)
         results = []
-        with mock.patch("sys.stdout", io.StringIO()) as out, mock.patch("sys.stderr", io.StringIO()):
+        with mock.patch("sys.stdout", io.StringIO()) as out, mock.patch("sys.stderr", io.StringIO()) as err:
             with dc._unpack_lock(self.root):
                 worker = threading.Thread(target=lambda: results.append(
                     dc.main(["--root", str(self.root), "--force"], self.archive)))
                 worker.start()
                 deadline = time.monotonic() + 10
-                while "Waiting for another run" not in out.getvalue() and time.monotonic() < deadline:
+                while "Waiting for another run" not in err.getvalue() and time.monotonic() < deadline:
                     time.sleep(0.01)
-                self.assertIn("Waiting for another run", out.getvalue())
+                self.assertIn("Waiting for another run", err.getvalue())
                 self.assertEqual(results, [])  # still blocked while the lock is held
             worker.join(10)
         self.assertEqual(results, [0])
         self.assertIn(f"Verified {self.root}:", out.getvalue())
         self.assertNotIn("Verified " + str(self.dir / ".odaq"), out.getvalue())
 
+    def test_unpack_after_waiting_keeps_the_other_runs_folder(self):
+        self.assertEqual(self.run_main(), 0)
+        with mock.patch("sys.stdout", io.StringIO()) as out, mock.patch("sys.stderr", io.StringIO()) as err:
+            with dc._unpack_lock(self.root):
+                worker = threading.Thread(target=dc.extract, args=(self.zip, self.root, self.archive))
+                worker.start()
+                deadline = time.monotonic() + 10
+                while "Waiting for another run" not in err.getvalue() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                # Meanwhile "the other run" renames a freshly unpacked folder into place.
+                fresh = self.dir / "fresh"
+                dc.shutil.copytree(self.root, fresh)
+                dc.shutil.rmtree(self.root)
+                os.rename(fresh, self.root)
+                swapped = self.root.stat().st_ino
+            worker.join(10)
+        self.assertIn("Another run has just unpacked", out.getvalue())
+        self.assertNotIn("Unpacking to", out.getvalue())
+        self.assertEqual(self.root.stat().st_ino, swapped)
+
+    def test_finished_swap_is_not_undone(self):
+        # Killed after the swap (the "done" marker exists), then the user removed root.
+        self.assertEqual(self.run_main(), 0)
+        tmp = self.dir / ".odaq-collection-unpack-swapped0"
+        (tmp / "previous").mkdir(parents=True)
+        (tmp / "previous" / "old-marker").write_text("old")
+        (tmp / "done").touch()
+        dc.shutil.rmtree(self.root)
+        self.assertEqual(self.run_main(), 0, self.stderr)  # unpacks again from the zip
+        self.assertFalse((self.root / "old-marker").exists())
+        self.assertEqual(self.listing(), ["odaq-collection", "odaq-collection.zip"])
+
+    def test_sibling_roots_temp_folders_are_left_alone(self):
+        self.assertEqual(self.run_main(), 0)
+        sibling = self.dir / ".odaq-collection-unpack-x-unpack-abcd1234"  # of root "odaq-collection-unpack-x"
+        sibling.mkdir()
+        self.assertEqual(self.run_main(), 0)
+        self.assertTrue(sibling.is_dir())
+
+    def test_flaky_file_mirror_is_retried(self):
+        mirror = self.dir / "mirror.zip"
+        mirror.write_bytes(ZIP)
+        urlopen, calls = dc.urllib.request.urlopen, []
+
+        def flaky(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise dc.urllib.error.URLError(OSError(errno.EIO, "Input/output error"))
+            return urlopen(*args, **kwargs)
+
+        with mock.patch.object(dc.urllib.request, "urlopen", flaky):
+            self.assertEqual(self.run_main("--url", mirror.as_uri()), 0, self.stderr)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(self.sleeps), 1)
+        self.assertEqual(self.zip.read_bytes(), ZIP)
+
+    def test_manifest_with_a_directory_as_zip(self):
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.run_main("--zip", str(self.dir), "--manifest", str(self.dir / "m.csv")), 1)
+        self.assertIn("is not a file", self.stderr)
+
+    def test_zip_with_undecodable_name_is_ignored(self):
+        self.assertEqual(self.run_main(), 0)
+        data = _make_zip({**ENTRIES, "odaq-collection/\u00e9.txt": b""}).replace(b"\xc3\xa9", b"\xff\xfe")
+        self.zip.write_bytes(data)
+        with mock.patch("sys.stdout", io.StringIO()) as out:
+            dc.verify_folder(self.root, replace(self.archive, size=len(data)), self.zip)
+        self.assertIn("Ignoring", out.getvalue())
+
     def test_leftover_that_cannot_be_removed_is_reported(self):
         self.assertEqual(self.run_main(), 0)
-        (self.dir / ".odaq-collection-unpack-stuck").mkdir()
+        (self.dir / ".odaq-collection-unpack-stuck000").mkdir()
         with mock.patch.object(dc.shutil, "rmtree", side_effect=PermissionError("denied")), \
                 mock.patch("sys.stdout", io.StringIO()) as out:
             self.assertEqual(dc.main(["--root", str(self.root)], self.archive), 0)

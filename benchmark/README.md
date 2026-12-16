@@ -33,10 +33,17 @@ targets are slightly shorter. These are part of the published data; the metrics
 resample or trim as needed.
 
 An existing zip or unpacked folder is verified and reused without network access. To
-download from a mirror of the same zip, pass `--url <mirror URL>`; the MD5 check is
+download from a mirror of the same zip, pass `--url <mirror URL>` (http, https or file); the MD5 check is
 the same. Once the folder is unpacked, `odaq-collection.zip` can be deleted, unless you
 publish a mirror (step 6): keep it until `--manifest` has been written, because the
 manifest's CRC-32 values are checked against the zip.
+
+Unpacking happens in a hidden `.odaq-collection-unpack-*` folder next to the collection,
+which is renamed into place only after it is verified; a later run cleans up after an
+interrupted one. Two runs on the same folder take turns through a lock file. On file
+systems without file locks (some NFS, Lustre or sshfs mounts) they are not protected,
+so run one at a time there, and remove leftover `.odaq-collection-unpack-*` folders by
+hand once no run is going.
 
 ### 2. Configure the Collection Path
 
