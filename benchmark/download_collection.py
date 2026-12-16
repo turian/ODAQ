@@ -733,7 +733,10 @@ def write_manifest(root: Path, out: Path, archive: Archive, zip_path: Path | Non
     if zip_path is not None and zip_path.exists():
         zip_md5 = _md5(zip_path)
         if zip_md5 != archive.md5:
-            raise CollectionError(f"MD5 of {zip_path} is {zip_md5}, expected {archive.md5}")
+            # A manifest must not claim a check against a zip that isn't the published one.
+            raise CollectionError(f"cannot write the manifest: MD5 of {zip_path} is {zip_md5}, expected "
+                                  f"{archive.md5}; remove or replace the zip beside the folder (it is not "
+                                  f"Zenodo's), or let download_collection.py fetch it (--force)")
         with zipfile.ZipFile(zip_path) as zf:
             zip_crcs = {i.filename: i.CRC for i in zf.infolist() if not i.is_dir()}
     rows = []

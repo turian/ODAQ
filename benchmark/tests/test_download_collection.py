@@ -573,6 +573,17 @@ class OfflineTests(_Case):
         self.assertIn("MD5 of", self.stderr)
         self.assertFalse((self.dir / "files.csv").exists())
 
+    def test_manifest_refuses_a_wrong_zip_beside_a_good_folder(self):
+        self.assertEqual(self.run_main(), 0)
+        for data in [b"not a zip", ZIP[:-1] + bytes([ZIP[-1] ^ 0xFF])]:
+            with self.subTest(size=len(data)):
+                self.zip.write_bytes(data)
+                self.assertEqual(self.run_main("--manifest", str(self.dir / "files.csv")), 1)
+                self.assertIn("remove or replace the zip beside the folder (it is not Zenodo's), "
+                              "or let download_collection.py fetch it", self.stderr)
+                self.assertFalse((self.dir / "files.csv").exists())
+                self.assertEqual(self.zip.read_bytes(), data)
+
 
 # ---------------------------------------------------------------------------
 # Unsafe zip entries
