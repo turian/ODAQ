@@ -30,15 +30,23 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import config
+
+try:
+    import fcntl  # POSIX; without it, leftovers of a killed unpack are not cleaned up
+except ImportError:
+    fcntl = None
 
 # ---------------------------------------------------------------------------
 # Pinned archive
@@ -74,6 +82,7 @@ CHUNK_SIZE = 1 << 20      # bytes per read and hash update
 TIMEOUT = 60              # seconds without data before a request fails
 MAX_WAIT = 600            # cap on a server's Retry-After, in seconds
 IGNORED_NAMES = {".DS_Store"}  # files the OS may add to an unpacked folder
+URL_SCHEMES = ("http", "https", "file")
 
 
 class CollectionError(Exception):
@@ -142,6 +151,8 @@ def _retry_after(headers: Any) -> float | None:
         when = email.utils.parsedate_to_datetime(value)
     except (TypeError, ValueError):
         return None
+    if when.tzinfo is None:  # "-0000" means UTC with no stated offset
+        when = when.replace(tzinfo=timezone.utc)
     return max((when - datetime.now(timezone.utc)).total_seconds(), 0.0)
 
 
@@ -164,12 +175,13 @@ def _not_same_zip(url: str, served: str, size: int) -> CollectionError:
 def download(url: str, part: Path, size: int, retries: int = 8, backoff: float = 5.0) -> None:
     """Download `url` into `part`, resuming from the bytes already there.
 
-    Asks for the missing bytes with a Range request. A server that ignores Range
-    sends the whole file; its first bytes are then skipped, so the partial file is
-    never truncated. Retries on HTTP 403, 429 and 5xx and on dropped connections,
-    waiting for the server's Retry-After when it sends one. The retry count resets
-    only when a request makes the partial file longer than before, so a slow but
-    working download is never abandoned and a broken one always stops.
+    Asks for the missing bytes with a Range request. A server that ignores Range,
+    or answers it from an earlier offset, has the bytes the partial file already
+    holds skipped, so the partial file is never truncated. Retries on HTTP 403, 429
+    and 5xx and on dropped connections, waiting for the server's Retry-After when it
+    sends one. The retry count resets only when a request makes the partial file
+    longer than before, so a slow but working download is never abandoned and a
+    broken one always stops.
 
     Args:
         url: Source URL (http, https or file).
@@ -179,9 +191,13 @@ def download(url: str, part: Path, size: int, retries: int = 8, backoff: float =
         backoff: Base wait in seconds when the server sends no Retry-After.
 
     Raises:
-        CollectionError: The source has a different size, refuses the request, or
-            keeps failing after `retries` retries.
+        CollectionError: The source has a different size, refuses the request, a
+            local file cannot be read or written, or the source keeps failing
+            after `retries` retries.
     """
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+    if scheme not in URL_SCHEMES:
+        raise CollectionError(f"Unsupported URL {url!r}: use http://, https:// or file://")
     failures = 0
     best = part.stat().st_size if part.exists() else 0  # longest partial file so far
     while True:
@@ -199,10 +215,10 @@ def download(url: str, part: Path, size: int, retries: int = 8, backoff: float =
                 header = response.headers.get("Content-Range")
                 if status == 206:
                     span = _content_range(header)
-                    if span is None or span[0] != have:
+                    if span is None or span[0] is None or span[0] > have:
                         raise CollectionError(f"{url} answered a Range request with an unexpected "
                                               f"Content-Range: {header}")
-                    total, skip = span[1], 0
+                    total, skip = span[1], have - span[0]  # skip what an earlier start repeats
                 else:
                     length = response.headers.get("Content-Length")
                     total, skip = (int(length) if length else None), have
@@ -212,11 +228,18 @@ def download(url: str, part: Path, size: int, retries: int = 8, backoff: float =
                 if total is not None and total != size:
                     raise _not_same_zip(url, f"{total:,}", size)
                 progress = _Progress(size, have)
-                with open(part, "ab") as f:
+                try:
+                    f = open(part, "ab")
+                except OSError as error:  # e.g. no permission: retrying will not help
+                    raise CollectionError(f"Cannot write {part}: {error}") from error
+                with f:
                     while chunk := response.read(CHUNK_SIZE):
                         if skip:
                             dropped = min(skip, len(chunk))
                             chunk, skip = chunk[dropped:], skip - dropped
+                        # A wrong source that sends no length can still fill the partial file
+                        # with up to `size` wrong bytes; the MD5 check rejects them and the
+                        # next run starts over. That is the price of never truncating.
                         if have + wrote + len(chunk) > size:
                             raise _not_same_zip(url, f"more than {size:,}", size)
                         try:
@@ -240,7 +263,13 @@ def download(url: str, part: Path, size: int, retries: int = 8, backoff: float =
                 raise CollectionError(f"{url} answered HTTP {error.code} {error.reason}") from error
             reason, wait = f"HTTP {error.code}", _retry_after(error.headers)
         except (OSError, http.client.HTTPException) as error:
+            if scheme == "file":  # a local file that cannot be read will not appear by waiting
+                raise CollectionError(f"Cannot read {url}: {error}") from error
             reason, wait = f"{type(error).__name__}: {error}", None
+        # Progress is a longer partial file than ever before, or data after a 206.
+        # Known limits, left as they are: `best` is not lowered when the partial file
+        # is deleted, so a server that alternates 206 and a same-size 416 could keep
+        # this loop going; it would have to contradict itself on every request.
         if have + wrote > best or (status == 206 and wrote):
             best, failures = max(best, have + wrote), 0
         else:
@@ -339,12 +368,105 @@ def check_members(zf: zipfile.ZipFile, top_dir: str) -> None:
             raise CollectionError(f"Zip entry is outside {top_dir}/: {name!r}")
 
 
+def _unpack_prefix(root: Path) -> str:
+    """Name prefix of the temporary folders that `extract` creates beside `root`."""
+    return f".{root.name}-unpack-"
+
+
+@contextmanager
+def _unpack_lock(root: Path, wait: bool = True) -> Iterator[bool | None]:
+    """Hold an exclusive lock on `.<root>-unpack.lock` beside `root`.
+
+    `extract` holds it while its temporary folder exists, so that another run never
+    mistakes that folder for the leftover of a killed unpack.
+
+    Args:
+        root: Unpacked collection folder.
+        wait: Wait for the lock; otherwise give up at once if another run holds it.
+
+    Yields:
+        True while the lock is held, False if `wait` is False and another run holds
+        it, None where file locks are not available: no fcntl, a lock file that
+        cannot be created (read-only folder), or a file system without flock
+        support (some NFS, Lustre or sshfs mounts).
+    """
+    if fcntl is None:
+        yield None
+        return
+    try:
+        lock = open(root.parent / f".{root.name}-unpack.lock", "a")
+    except OSError:
+        yield None
+        return
+    with lock:
+        held: bool | None = True
+        try:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                held = False
+                if wait:
+                    print("Waiting for another run to finish unpacking...")
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    held = True
+        except OSError:  # BlockingIOError is handled above; this is "not supported"
+            held = None
+        if not held:
+            yield held
+            return
+        try:
+            yield True
+        finally:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            except OSError:
+                pass  # closing the file releases the lock anyway
+
+
+def recover_interrupted(root: Path) -> None:
+    """Clean up after an `extract` that was killed, e.g. with SIGKILL.
+
+    `extract` works in hidden `.<root>-unpack-*` folders beside `root` and holds the
+    unpack lock while it does. If such a folder exists and the lock is free, the run
+    that made it is gone. If `root` is missing too, that run was killed between
+    moving the previous `root` aside and renaming the new one into place, so the
+    previous folder is moved back. The leftover folders are then deleted. If another
+    run holds the lock, or file locks are not available, nothing is touched.
+
+    Args:
+        root: Unpacked collection folder.
+    """
+    pattern = _unpack_prefix(root) + "*"
+    if not root.parent.is_dir() or not any(root.parent.glob(pattern)):
+        return
+    with _unpack_lock(root, wait=False) as held:
+        if not held:
+            why = ("another run is unpacking" if held is False
+                   else "file locks are not available here")
+            print(f"  Leaving {root.parent / pattern} alone: {why}")
+            return
+        for tmp in sorted(root.parent.glob(pattern)):
+            if not tmp.is_dir() or tmp.is_symlink():
+                continue
+            previous = tmp / "previous"
+            if previous.is_dir() and not (root.exists() or root.is_symlink()):
+                print(f"Restoring {root} from {previous}, left aside by an interrupted unpack")
+                os.rename(previous, root)
+            try:
+                shutil.rmtree(tmp)
+            except OSError as error:
+                print(f"  Could not remove {tmp}, left by an interrupted unpack: {error}")
+            else:
+                print(f"Removed {tmp}, left by an interrupted unpack")
+
+
 def extract(zip_path: Path, root: Path, archive: Archive) -> None:
     """Unpack a verified zip so that `root` holds the contents of `archive.top_dir`.
 
     Runs the zip's CRC test and `check_members` first, unpacks into a temporary
-    folder beside `root`, then renames it into place. An existing `root` is replaced
-    only after the new folder is complete.
+    folder beside `root` while holding the unpack lock, verifies the unpacked tree
+    (`verify_folder`), then renames it into place. An existing `root` is replaced
+    only after the new folder is complete and verified.
 
     Args:
         zip_path: Verified zip.
@@ -352,40 +474,76 @@ def extract(zip_path: Path, root: Path, archive: Archive) -> None:
         archive: Pinned layout facts.
 
     Raises:
-        CollectionError: The zip fails its CRC test or has an unsafe entry.
+        CollectionError: The zip fails its CRC test, has an unsafe entry, or
+            unpacks to a tree that does not match the published collection.
     """
     root.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zip_path) as zf:
+    with zipfile.ZipFile(zip_path) as zf, _unpack_lock(root):
         check_members(zf, archive.top_dir)
         print(f"Testing CRCs of {len(zf.infolist())} zip entries...")
         bad = zf.testzip()
         if bad is not None:
             raise CollectionError(f"CRC check failed for {bad!r} in {zip_path}")
-        tmp = Path(tempfile.mkdtemp(prefix=f".{root.name}-", dir=root.parent))
+        tmp = Path(tempfile.mkdtemp(prefix=_unpack_prefix(root), dir=root.parent))
         try:
             print(f"Unpacking to {tmp}...")
             zf.extractall(tmp)
-            old = tmp / "previous"
-            if root.exists():
-                os.rename(root, old)
             try:
+                count, total = verify_folder(tmp / archive.top_dir, archive, zip_path,
+                                             report=False)
+            except CollectionError as error:
+                raise CollectionError(f"The unpacked tree is incomplete; {root} was left "
+                                      f"unchanged.\n{error}") from error
+            old = tmp / "previous"
+            try:
+                if root.exists():
+                    os.rename(root, old)
                 os.rename(tmp / archive.top_dir, root)
             except BaseException:  # put the previous folder back, even on Ctrl-C
-                if old.exists():
+                if old.exists() and not root.exists():
                     os.rename(old, root)
                 raise
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
-    print(f"Unpacked {root}")
+    print(f"Unpacked {root}\nVerified {root}: {count:,} files, {total:,} bytes")
 
 
-def verify_folder(root: Path, archive: Archive, zip_path: Path | None = None) -> None:
+def _zip_entries(zip_path: Path, archive: Archive) -> dict[str, int] | None:
+    """Return the zip's file sizes by entry name, or None if it is not the pinned zip.
+
+    This is a cheap test (size, entry count and total size), not the MD5 check, so
+    that reusing an unpacked folder stays fast. A zip that fails it is ignored.
+    """
+    if not zip_path.is_file():
+        return None
+    if zip_path.stat().st_size != archive.size:
+        print(f"  Ignoring {zip_path}: it is not the published zip")
+        return None
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            entries = {i.filename: i.file_size for i in zf.infolist() if not i.is_dir()}
+    except (zipfile.BadZipFile, OSError):
+        entries = None
+    if (entries is None or len(entries) != archive.file_count
+            or sum(entries.values()) != archive.total_bytes):
+        print(f"  Ignoring {zip_path}: it is not the published zip")
+        return None
+    return entries
+
+
+def verify_folder(root: Path, archive: Archive, zip_path: Path | None = None,
+                  report: bool = True) -> tuple[int, int]:
     """Check an unpacked folder's file count and total size, and each file's size against the zip.
 
     Args:
         root: Unpacked collection folder.
         archive: Pinned file count and total size.
-        zip_path: Optional verified zip to compare every file's size with.
+        zip_path: Optional zip to compare every file's size with; ignored if it is
+            not the published zip.
+        report: Print a "Verified" line.
+
+    Returns:
+        The number of files and their total size in bytes.
 
     Raises:
         CollectionError: Files are missing, extra or have a different size.
@@ -396,17 +554,13 @@ def verify_folder(root: Path, archive: Archive, zip_path: Path | None = None) ->
         if path.is_file() and path.name not in IGNORED_NAMES
     }
     problems = []
-    if zip_path is not None and zip_path.exists():
-        with zipfile.ZipFile(zip_path) as zf:
-            prefix = archive.top_dir + "/"
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                rel = info.filename[len(prefix):]
-                if rel not in files:
-                    problems.append(f"missing: {rel}")
-                elif files[rel] != info.file_size:
-                    problems.append(f"size {files[rel]:,} != {info.file_size:,}: {rel}")
+    entries = _zip_entries(zip_path, archive) if zip_path is not None else None
+    for name, entry_size in (entries or {}).items():
+        rel = name[len(archive.top_dir) + 1:]
+        if rel not in files:
+            problems.append(f"missing: {rel}")
+        elif files[rel] != entry_size:
+            problems.append(f"size {files[rel]:,} != {entry_size:,}: {rel}")
     count, total = len(files), sum(files.values())
     if count != archive.file_count or total != archive.total_bytes:
         problems.append(f"{count:,} files with {total:,} bytes, expected "
@@ -415,46 +569,55 @@ def verify_folder(root: Path, archive: Archive, zip_path: Path | None = None) ->
         raise CollectionError(f"{root} does not match the published collection:\n  "
                               + "\n  ".join(problems[:20])
                               + "\nRemove it, or pass --force to download and unpack it again.")
-    print(f"Verified {root}: {count:,} files, {total:,} bytes")
+    if report:
+        print(f"Verified {root}: {count:,} files, {total:,} bytes")
+    return count, total
 
 
 # ---------------------------------------------------------------------------
 # Inventory check
 # ---------------------------------------------------------------------------
 
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
 def _pair_notes(target: Any, ref: Any) -> list[tuple[str, str]]:
-    """Describe how a target's format and length differ from its reference's.
+    """Describe how a target's sample rate and length differ from its reference's.
 
     Args:
         target: soundfile info of the target.
         ref: soundfile info of the reference.
 
     Returns:
-        (kind, detail) for each difference: "sample rate", "channels" or "length".
-        Lengths are compared in frames at the same rate, else in seconds.
+        (kind, detail) for each difference: "sample rate" or "length". Lengths are
+        compared in frames at the same rate; at different rates they count as
+        different when the durations differ by more than one sample at the lower rate.
     """
     notes = []
     if target.samplerate != ref.samplerate:
         notes.append(("sample rate", f"{target.samplerate} Hz, reference {ref.samplerate} Hz"))
-    if target.channels != ref.channels:
-        notes.append(("channels", f"{target.channels} ch, reference {ref.channels} ch"))
     if target.samplerate == ref.samplerate:
         if target.frames != ref.frames:
             notes.append(("length", f"{target.frames} frames, reference {ref.frames} "
                                     f"({target.frames - ref.frames:+d})"))
-    elif abs(target.duration - ref.duration) > 1 / min(target.samplerate, ref.samplerate):
+    # |t.frames / t.rate - r.frames / r.rate| > 1 / min(rates), in exact integers
+    elif (abs(target.frames * ref.samplerate - ref.frames * target.samplerate)
+          > max(target.samplerate, ref.samplerate)):
         notes.append(("length", f"{target.duration:.4f} s, reference {ref.duration:.4f} s"))
     return notes
 
 
 def check_collection(root: Path, archive: Archive, registry: dict | None = None) -> bool:
-    """Check that every subset loader's WAV pairs exist and can be read.
+    """Check that every subset loader's WAV pairs exist and have readable headers.
 
     For each loader, every target and reference path must exist and have a readable
-    WAV header. Where a target differs from its reference in sample rate, channel
-    count or length, this is reported as a note, not an error: the published data
-    has such pairs (low-rate anchors, slightly shorter outputs), and each metric in
-    metrics.py resamples or trims as it needs. Files are only read.
+    WAV header, and each target must have as many channels as its reference (the
+    metrics pair channels up and would fail otherwise). Where a target differs from
+    its reference in sample rate or length, this is reported as a note, not an
+    error: the published data has such pairs (low-rate anchors, slightly shorter
+    outputs), and each metric in metrics.py resamples or trims as it needs. Files
+    are only read.
 
     Args:
         root: Unpacked collection folder.
@@ -462,12 +625,17 @@ def check_collection(root: Path, archive: Archive, registry: dict | None = None)
         registry: Subset loaders by name; defaults to LOADER_REGISTRY.
 
     Returns:
-        True when no path is missing or unreadable.
+        True when no path is missing or unreadable and no channel counts differ.
     """
-    import soundfile as sf
+    try:
+        import soundfile as sf
 
-    if registry is None:
-        from dataloaders_registry import LOADER_REGISTRY as registry
+        if registry is None:
+            from dataloaders_registry import LOADER_REGISTRY as registry
+    except ImportError as error:
+        print(f"ERROR: --check needs the benchmark's dependencies ({error}); "
+              f"install them with: pip install -r requirements.txt")
+        return False
 
     root = root.resolve()
     infos: dict[str, Any] = {}
@@ -506,14 +674,17 @@ def check_collection(root: Path, archive: Archive, registry: dict | None = None)
             wavs.update((pair["target_wav"], pair["ref_wav"]))
             if target is None or ref is None:
                 continue
+            if target.channels != ref.channels:
+                errors.append(f"{rel(pair['target_wav'])}: {target.channels} channels, "
+                              f"reference {ref.channels}")
             for kind, detail in _pair_notes(target, ref):
                 notes.setdefault((name, kind), []).append(f"{rel(pair['target_wav'])}: {detail}")
                 noted.add(pair["target_wav"])
         total_pairs += len(pairs)
         used |= wavs
-        print(f"  {name}: {len(pairs)} pairs, {len(wavs)} WAVs, {len(errors) - before} problems, "
-              f"{len(noted)} pairs with notes")
-    print(f"  TOTAL: {total_pairs} pairs, {len(used)} WAVs")
+        print(f"  {name}: {_plural(len(pairs), 'pair')}, {_plural(len(wavs), 'WAV')}, "
+              f"{_plural(len(errors) - before, 'problem')}, {_plural(len(noted), 'pair')} with notes")
+    print(f"  TOTAL: {_plural(total_pairs, 'pair')}, {_plural(len(used), 'WAV')}")
 
     formats: dict[str, int] = {}
     for found in infos.values():
@@ -521,13 +692,13 @@ def check_collection(root: Path, archive: Archive, registry: dict | None = None)
             key = f"{found.samplerate} Hz, {found.channels} ch, {found.subtype}"
             formats[key] = formats.get(key, 0) + 1
     for key, n in sorted(formats.items()):
-        print(f"  {n:4d} WAVs: {key}")
+        print(f"  {n:4d} {'WAV ' if n == 1 else 'WAVs'}: {key}")
 
     if notes:
         print("NOTE: these targets differ from their reference (not an error; metrics resample "
               "or trim as needed):")
         for (name, kind), examples in notes.items():
-            print(f"  {name}: {kind} differs in {len(examples)} pairs, e.g.")
+            print(f"  {name}: {kind} differs in {_plural(len(examples), 'pair')}, e.g.")
             for example in examples[:3]:
                 print(f"    {example}")
     if (total_pairs, len(used)) != (archive.pairs, archive.wavs):
@@ -537,7 +708,7 @@ def check_collection(root: Path, archive: Archive, registry: dict | None = None)
         print(f"ERROR: {error}")
     if len(errors) > 20:
         print(f"ERROR: ... and {len(errors) - 20} more")
-    print("Check passed" if not errors else f"Check FAILED: {len(errors)} problems")
+    print("Check passed" if not errors else f"Check FAILED: {_plural(len(errors), 'problem')}")
     return not errors
 
 
@@ -608,8 +779,9 @@ def main(argv: list[str] | None = None, archive: Archive = ODAQ_COLLECTION) -> i
     parser.add_argument("--retries", type=int, default=8,
                         help="consecutive failed requests allowed before giving up (default: 8)")
     parser.add_argument("--check", action="store_true",
-                        help="check that every subset loader's WAV files exist and can be read, and note "
-                             "format and length differences (needs pandas and soundfile)")
+                        help="check that every subset loader's WAV files exist, have readable headers and "
+                             "matching channel counts, and note sample rate and length "
+                             "differences (needs pandas and soundfile)")
     parser.add_argument("--manifest", type=Path, default=None,
                         help="write a CSV of path, subset, size, CRC-32 and SHA-256 per file")
     args = parser.parse_args(argv)
@@ -617,12 +789,17 @@ def main(argv: list[str] | None = None, archive: Archive = ODAQ_COLLECTION) -> i
     zip_path = args.zip or root.parent / f"{archive.top_dir}.zip"
 
     try:
+        if root.is_symlink():  # work on the real folder, never replace the link
+            if not root.exists():
+                raise CollectionError(f"--root {root} is a broken symbolic link to "
+                                      f"{os.readlink(root)}; fix or remove it")
+            root = root.resolve()
+        recover_interrupted(root)
         if root.is_dir() and not args.force:
             verify_folder(root, archive, zip_path)
         else:
             fetch_zip(zip_path, archive, args.url, force=args.force, retries=args.retries)
-            extract(zip_path, root, archive)
-            verify_folder(root, archive, zip_path)
+            extract(zip_path, root, archive)  # verifies the tree before moving it into place
         if args.manifest is not None:
             write_manifest(root, args.manifest, archive, zip_path)
     except (CollectionError, OSError, zipfile.BadZipFile) as error:

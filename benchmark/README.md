@@ -25,15 +25,18 @@ from step 2 (by default `./odaq-collection`):
 python download_collection.py --check
 ```
 
-`--check` also confirms that every subset's target and reference WAV files exist and
-can be read (688 pairs from 784 WAV files). It lists, as notes, the targets whose
-sample rate, channels or length differ from their reference: the 2025-lanzendorfer
-anchors are stored at 3.5 and 7 kHz, and four proposed-addition targets are slightly
-shorter. These are part of the published data; the metrics resample or trim as needed.
+`--check` also confirms that every subset's target and reference WAV files exist, have
+a readable header and the same number of channels (688 pairs from 784 WAV files). It
+lists, as notes, the targets whose sample rate or length differ from their reference:
+the 2025-lanzendorfer anchors are stored at 3.5 and 7 kHz, and four proposed-addition
+targets are slightly shorter. These are part of the published data; the metrics
+resample or trim as needed.
 
 An existing zip or unpacked folder is verified and reused without network access. To
 download from a mirror of the same zip, pass `--url <mirror URL>`; the MD5 check is
-the same. Once the folder is unpacked, `odaq-collection.zip` can be deleted.
+the same. Once the folder is unpacked, `odaq-collection.zip` can be deleted, unless you
+publish a mirror (step 6): keep it until `--manifest` has been written, because the
+manifest's CRC-32 values are checked against the zip.
 
 ### 2. Configure the Collection Path
 
