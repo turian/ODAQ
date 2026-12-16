@@ -209,10 +209,16 @@ given with `--manifest`), and that the tree's file count and total size match th
 record. `--upload` requires `--manifest`: since the mirror has no zip, the manifest is what
 ties the tree to Zenodo. Write it with `python download_collection.py --manifest manifest.csv`
 while Zenodo's zip (downloaded and MD5-verified by the helper) lies beside the collection
-folder (keep it until then), so every file's CRC-32 is checked against the zip. The upload is split
+folder (keep it until then), so every file's CRC-32 is checked against the zip; its `zip_md5`
+column records that check, and `--upload` refuses a manifest without it. A new repository is
+private unless `--public` is given; an existing repository keeps its visibility, and a public one
+is uploaded to only with `--public`. Visibility, an existing tag, files already on the Hub and
+`hf_xet` are all checked before anything is written there. The upload sends only the planned files, is split
 into several commits and resumes when run again; nothing on the Hub is deleted. Afterwards
 every remote file's size and checksum is compared with the local one, and the commit is tagged
-only if all match. Credentials come from `huggingface_hub` (`hf auth login` or `HF_TOKEN`).
+only if all match. Hashing, the upload and the verification show progress with an ETA (a bar on
+a terminal, a line every 30 s in a log). Credentials come from `huggingface_hub`
+(`hf auth login` or `HF_TOKEN`).
 
 
 ## How Results Are Reported

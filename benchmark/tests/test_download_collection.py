@@ -551,12 +551,27 @@ class OfflineTests(_Case):
     def test_manifest_matches_zip(self):
         self.assertEqual(self.run_main("--manifest", str(self.dir / "files.csv")), 0)
         lines = (self.dir / "files.csv").read_text().splitlines()
-        self.assertEqual(lines[0], "path,subset,size,crc32,sha256")
+        self.assertEqual(lines[0], "path,subset,size,crc32,sha256,zip_md5")
         self.assertEqual(len(lines), 1 + self.archive.file_count)
         name = "odaq-collection/2025-aes/item/target.wav"
         data = ENTRIES[name]
         self.assertIn(f"{name},2025-aes,{len(data)},", "\n".join(lines))
         self.assertIn(hashlib.sha256(data).hexdigest(), "\n".join(lines))
+        self.assertTrue(all(line.endswith("," + self.archive.md5) for line in lines[1:]))
+
+    def test_manifest_without_zip_records_no_check(self):
+        self.assertEqual(self.run_main(), 0)
+        self.zip.unlink()
+        self.assertEqual(self.run_main("--manifest", str(self.dir / "files.csv")), 0)
+        lines = (self.dir / "files.csv").read_text().splitlines()
+        self.assertTrue(all(line.endswith(",") for line in lines[1:]))
+
+    def test_manifest_refuses_a_zip_with_another_md5(self):
+        self.assertEqual(self.run_main(), 0)
+        other = replace(self.archive, md5="0" * 32)
+        self.assertEqual(self.run_main("--manifest", str(self.dir / "files.csv"), archive=other), 1)
+        self.assertIn("MD5 of", self.stderr)
+        self.assertFalse((self.dir / "files.csv").exists())
 
 
 # ---------------------------------------------------------------------------
